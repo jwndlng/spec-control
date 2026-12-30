@@ -194,25 +194,34 @@ export const HELP_SECTIONS: readonly HelpSection[] = [
           <li>
             The agent's terminal is the <strong>Console</strong> tab of the change's detail view. What it changes is decided by
             its own permission prompts. A change has one running session at a time: while it runs, the timeline shows its
-            session badge instead of starters; use the timeline for the next lifecycle action. The Console tab holds the
-            terminal and selected session's maintenance actions. Its compact header keeps the agent, project, branch and
-            session/work status at the left, with End session and Open in editor at the right; the terminal gets at least
-            80% of the panel height. Agent and permission settings stay behind the collapsed Console settings gear.
+            session badge instead of starters; use the timeline for the next lifecycle action. When the next phase needs a
+            different managed worktree (such as Drafts to Implementing or Implementing to Archived) and a console already
+            exists, the primary phase action continues that console and its action menu offers opening a fresh console.
+            Both choices start the new phase in its own verified worktree and confirm before interrupting a running agent,
+            keeping the previous transcript, worktree, uncommitted files, branch and pull request intact. If the agent
+            profile cannot resume that exact conversation across worktrees, a new conversation starts with the phase
+            prompt while keeping the previous transcript reachable. The Console tab holds the terminal and selected
+            session's maintenance actions. Its compact header keeps the agent, project, branch and session/work status at
+            the left, with End session and Open in editor at the right; the terminal gets at least 80% of the panel
+            height. Agent and permission settings stay behind the collapsed Console settings gear.
           </li>
           <li>
             Change details show Backlog, Drafts, Ready, Implementing, Done and Archived in a lifecycle timeline. Smaller
             milestones follow the repository's schema and show local artifact and task progress. Phase actions sit beneath
             the step they advance, and a compact confirmation appears in a phase that needs completion evidence. During drafting, the timeline shows document progress. Once the required documents are ready, expand <strong>Open proposal PR manually</strong> if you need to confirm completion yourself. Open Drafts to read the planning document names and jump to an available file.
             Each pull request appears under the phase that created it. Pending checks update there, and a merged implementation
-            can still have an archive to deliver. Merge the implementation pull request before starting Archive. Choose Answer agent to return to a question in this change’s console.
+            can still have an archive to deliver. Merge the implementation pull request and make sure the default branch has
+            it locally before starting Archive; if a handoff fails after stopping the previous agent, retry directly at that
+            checkpoint while keeping the previous transcript reachable. Choose Answer agent to return to a question in this change’s console.
             The selected session's actions are directly available in the Console header, with an accessible actions label
             and no visible heading. Console shows that session’s path and work status. When a linked checkout supplies the artifacts, the copy icon beside its path in the change header copies the path itself.
             Implementing shows the recorded model when available.
           </li>
           <li>
-            In the demo, <strong>idempotency-keys</strong> shows a proposal waiting on PR #42, and <strong>deprecate-v1-auth</strong>
-            shows a blocked implementation delivery with its recovery option. These examples keep local task progress
-            separate from GitHub delivery state.
+            In the demo, <strong>idempotency-keys</strong> shows a proposal waiting on PR #42, <strong>deprecate-v1-auth</strong>
+            shows a blocked implementation delivery with its recovery option, and <strong>add-rate-limiting</strong> shows a
+            continued change console spanning Drafts and Implementing while letting you try continuing or opening a fresh
+            console from a phase action menu. These examples keep local task progress separate from GitHub delivery state.
             <figure class="help-lifecycle-figure" aria-labelledby="help-lifecycle-caption">
               <ol aria-label="Lifecycle phases">
                 <li>Backlog</li><li>Drafts</li><li>Ready</li><li>Implementing</li><li>Done</li><li>Archived</li>

@@ -3,12 +3,14 @@
 // (reportedState.ts). User-only files: a terminal shows whatever the agent printed.
 import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { OPEN_SESSION_STATES, type Session } from "../../shared/types.ts";
+import { OPEN_SESSION_STATES, type PhaseHandoff, type Session } from "../../shared/types.ts";
 import { sessionsDir } from "../paths.ts";
 
 export const KEEP_ENDED_SESSIONS = 50;
 const SESSION_ID = /^[a-f0-9-]{36}$/;
 const STATE_FILE = "agent-state";
+const HANDOFFS_FILE = "handoffs.json";
+const HANDOFF_WRITE_KEY = "__handoffs__";
 
 export class SessionStore {
   private writes = new Map<string, Promise<unknown>>();
@@ -94,9 +96,46 @@ export class SessionStore {
     this.writes.delete(id);
   }
 
-  /** Keeps every running session and the newest `keep` ended ones; returns the ids it removed. */
-  async prune(sessions: Session[], keep = KEEP_ENDED_SESSIONS): Promise<string[]> {
-    const ended = sessions.filter((s) => !OPEN_SESSION_STATES.includes(s.state)).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  async loadHandoffs(): Promise<PhaseHandoff[]> {
+    try {
+      const parsed = JSON.parse(await readFile(join(sessionsDir(), HANDOFFS_FILE), "utf8")) as unknown;
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (item): item is PhaseHandoff =>
+          Boolean(item) &&
+          typeof item === "object" &&
+          typeof (item as PhaseHandoff).id === "string" &&
+          typeof (item as PhaseHandoff).repoId === "string" &&
+          typeof (item as PhaseHandoff).change === "string" &&
+          typeof (item as PhaseHandoff).action === "string" &&
+          typeof (item as PhaseHandoff).consoleId === "string" &&
+          typeof (item as PhaseHandoff).destinationBranch === "string" &&
+          typeof (item as PhaseHandoff).destinationWorktreePath === "string" &&
+          ["preparing", "stopping-source", "launching", "failed"].includes((item as PhaseHandoff).state),
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  saveHandoffs(handoffs: readonly PhaseHandoff[]): Promise<void> {
+    const body = `${JSON.stringify(handoffs, null, 2)}\n`;
+    return this.serial(HANDOFF_WRITE_KEY, async () => {
+      const dir = sessionsDir();
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      const path = join(dir, HANDOFFS_FILE);
+      const tmp = `${path}.${process.pid}.${++this.tmpCounter}.tmp`;
+      await writeFile(tmp, body, { mode: 0o600 });
+      await rename(tmp, path);
+      await chmod(path, 0o600);
+    });
+  }
+
+  /** Keeps every running session, any protected sessions (e.g. failed handoff sources), and the newest `keep` ended ones; returns the ids it removed. */
+  async prune(sessions: Session[], keep = KEEP_ENDED_SESSIONS, protectedIds: ReadonlySet<string> = new Set()): Promise<string[]> {
+    const ended = sessions
+      .filter((s) => !OPEN_SESSION_STATES.includes(s.state) && !protectedIds.has(s.id))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const removed: string[] = [];
     for (const session of ended.slice(keep)) {
       await this.delete(session.id);

@@ -1,5 +1,5 @@
 // Agent profiles (design.md D16): an agent is a command line plus opening prompts. Nothing here knows any vendor.
-import { TASK_COMPLETION_INSTRUCTION, SHIP_COMPLETION_INSTRUCTION, AUTO_MERGE_DOCS_ARCHIVE_INSTRUCTION, AUTO_MERGE_DOCS_INSTRUCTION, AUTO_MERGE_DOCS_PROPOSAL_INSTRUCTION, PROPOSAL_TITLE_CONVENTIONAL, PROPOSAL_TITLE_PLAIN, CARRY_OVER_ARCHIVE_PROMPT, CONVENTIONAL_COMMITS_SHIP_SENTENCE, DEFAULT_INTEGRATE_PROMPT, DEFAULT_MERGE_PROMPT, DEFAULT_RESOLVE_CONFLICTS_PROMPT, DEFAULT_SHIP_PROMPT, FAST_FORWARD_CONTINUE_SENTENCE, FAST_FORWARD_SHIP_SENTENCE, fastForwardAvailable, mergeTargetSentence, proposalHandoverSentence, REMOVE_DUPLICATE_DIFFERING_SENTENCE, REMOVE_DUPLICATE_IDENTICAL_SENTENCE, REMOVE_DUPLICATE_PROMPT, resolveConflictsTargetSentence, type AgentAvailability, type DuplicateAfterArchive, type AgentProfile, type Config, type PrTitleConvention, type PromptKey, type PullRequest, type RepoConfig, type SessionAction, type StrandedArchive } from "../../shared/types.ts";
+import { TASK_COMPLETION_INSTRUCTION, SHIP_COMPLETION_INSTRUCTION, AUTO_MERGE_DOCS_ARCHIVE_INSTRUCTION, AUTO_MERGE_DOCS_INSTRUCTION, AUTO_MERGE_DOCS_PROPOSAL_INSTRUCTION, PROPOSAL_TITLE_CONVENTIONAL, PROPOSAL_TITLE_PLAIN, CARRY_OVER_ARCHIVE_PROMPT, CONVENTIONAL_COMMITS_SHIP_SENTENCE, DEFAULT_INTEGRATE_PROMPT, DEFAULT_MERGE_PROMPT, DEFAULT_RESOLVE_CONFLICTS_PROMPT, DEFAULT_SHIP_PROMPT, FAST_FORWARD_CONTINUE_SENTENCE, FAST_FORWARD_SHIP_SENTENCE, fastForwardAvailable, mergeTargetSentence, proposalHandoverSentence, REMOVE_DUPLICATE_DIFFERING_SENTENCE, REMOVE_DUPLICATE_IDENTICAL_SENTENCE, REMOVE_DUPLICATE_PROMPT, resolveConflictsTargetSentence, type AgentAvailability, type ChangeSession, type DuplicateAfterArchive, type AgentProfile, type Config, type PrTitleConvention, type PromptKey, type PullRequest, type RepoConfig, type SessionAction, type StrandedArchive } from "../../shared/types.ts";
 import { AGENT_PRESETS } from "../../shared/agentDefaults.ts";
 import { proposalBranch } from "../../shared/sessionBranch.ts";
 import { whichOnPath } from "../paths.ts";
@@ -207,14 +207,85 @@ export interface Launch {
   typed?: string;
 }
 
+/** A profile-scoped conversation identifier safe to pass as an argument. */
+export const CONVERSATION_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+/** Whether the profile explicitly supports resuming an exact identified conversation in another worktree. */
+export function supportsCrossWorktreeResume(agent: AgentProfile): boolean {
+  return Boolean(agent.crossWorktreeResume?.command.some((arg) => arg.includes("{conversationId}")));
+}
+
+/** Whether the profile can assign a known conversation identifier on initial start. */
+export function assignsConversationId(agent: AgentProfile): boolean {
+  return Boolean(
+    agent.crossWorktreeResume?.startArgs?.some((arg) => arg.includes("{conversationId}")) ||
+      agent.command.some((arg) => arg.includes("{conversationId}")),
+  );
+}
+
 /**
  * Argument list for the agent. The prompt only ever becomes one whole argument or terminal input — never shell text.
  * Inside a longer argument it is inserted literally: a replacer function's result is not scanned for `$&` and the like.
  */
-export function launchCommand(agent: AgentProfile, prompt: string, model?: string): Launch {
-  const argv = withLaunchArgs(agent, agent.command, model);
-  if (!agent.command.some((arg) => arg.includes("{prompt}"))) return { argv, typed: typedForm(prompt) };
+export function launchCommand(agent: AgentProfile, prompt: string, model?: string, conversationId?: string): Launch {
+  let baseCommand = [...agent.command];
+  if (conversationId && CONVERSATION_ID.test(conversationId)) {
+    const startArgs = agent.crossWorktreeResume?.startArgs?.map((arg) => arg.replaceAll("{conversationId}", () => conversationId));
+    if (startArgs && startArgs.length > 0) {
+      baseCommand = [baseCommand[0], ...startArgs, ...baseCommand.slice(1)];
+    }
+    baseCommand = baseCommand.map((arg) => arg.replaceAll("{conversationId}", () => conversationId));
+  } else {
+    baseCommand = baseCommand.filter((arg) => !arg.includes("{conversationId}"));
+  }
+  const argv = withLaunchArgs(agent, baseCommand, model);
+  if (!baseCommand.some((arg) => arg.includes("{prompt}"))) return { argv, typed: typedForm(prompt) };
   return { argv: argv.map((arg) => arg.replaceAll("{prompt}", () => prompt)) };
+}
+
+/**
+ * Resumes an identified conversation in a different worktree only when the profile explicitly guarantees exact
+ * cross-worktree resume and the source session recorded a verified conversation identifier for that same profile.
+ * Plain `resumeCommand` (which continues the latest conversation in the same directory) is never used here.
+ */
+export function crossWorktreeResumeLaunch(
+  agent: AgentProfile,
+  source: Pick<ChangeSession, "id" | "agentId" | "conversationId" | "conversationIdProfile">,
+  prompt: string,
+  model?: string,
+): { resumed: true; launch: Launch; conversationId: string } | { resumed: false; reason: string } {
+  if (!supportsCrossWorktreeResume(agent)) {
+    return {
+      resumed: false,
+      reason: `${agent.name} cannot safely resume an identified conversation in another worktree; started a new conversation. The previous transcript remains available.`,
+    };
+  }
+  if (source.agentId !== agent.id) {
+    return {
+      resumed: false,
+      reason: `This phase uses ${agent.name} instead of the previous phase's agent; started a new conversation. The previous transcript remains available.`,
+    };
+  }
+  if (!source.conversationId || source.conversationIdProfile !== agent.id || !CONVERSATION_ID.test(source.conversationId)) {
+    return {
+      resumed: false,
+      reason: `No verified conversation identifier was recorded for the previous phase; started a new conversation. The previous transcript remains available.`,
+    };
+  }
+  const crossResume = agent.crossWorktreeResume;
+  if (!crossResume) {
+    return {
+      resumed: false,
+      reason: `${agent.name} cannot safely resume an identified conversation in another worktree; started a new conversation. The previous transcript remains available.`,
+    };
+  }
+  const conversationId = source.conversationId;
+  const template = crossResume.command.map((arg) => arg.replaceAll("{conversationId}", () => conversationId));
+  const argv = withLaunchArgs(agent, template, model);
+  const launch: Launch = template.some((arg) => arg.includes("{prompt}"))
+    ? { argv: argv.map((arg) => arg.replaceAll("{prompt}", () => prompt)) }
+    : { argv, typed: typedForm(prompt) };
+  return { resumed: true, launch, conversationId };
 }
 
 /**

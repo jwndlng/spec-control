@@ -522,6 +522,17 @@ export interface AgentProfile {
   promptSuffixes?: Partial<Record<PromptKey, string>>;
   /** Continues this agent's latest conversation in the same directory, e.g. ["claude", "--continue"]. */
   resumeCommand?: string[];
+  /**
+   * Verified cross-worktree exact conversation resume support (reuse-change-console).
+   * Only profiles declaring this — with `{conversationId}` in `command` — resume an exact conversation in another
+   * worktree; plain `resumeCommand` (which picks the latest conversation in the same directory) never qualifies.
+   */
+  crossWorktreeResume?: {
+    /** Argument list to resume an exact conversation in a different worktree; must include `{conversationId}`. */
+    command: string[];
+    /** Optional argument list inserted on initial launch to assign `{conversationId}` to the conversation. */
+    startArgs?: string[];
+  };
   /** Environment variables removed for the agent, e.g. API keys so a CLI's own login is used. */
   unsetEnv?: string[];
 }
@@ -764,10 +775,53 @@ export const SHIP_COMPLETION_INSTRUCTION = `${TASK_COMPLETION_INSTRUCTION} Ident
 export const FINISH_TASKS_PROMPT = `${TASK_COMPLETION_INSTRUCTION} Finish the remaining tasks in this checkout and report blockers. Do not ship as part of this request.`;
 export const FINISH_CHECKS_PROMPT = `${TASK_COMPLETION_INSTRUCTION} Verify the remaining checks against actual command results and PR check evidence; a merged PR alone proves no task complete. Prepare the verified task update for review in a follow-up PR when needed. Before committing or pushing, create a fresh follow-up branch in this worktree; never push to the merged branch or alter the main checkout. Leave tasks unresolved when evidence is missing.`;
 
+/** Whether a managed phase handoff continues the selected change console or opens a fresh console. */
+export type ConsoleHandoffMode = "continue" | "fresh";
+
+/** Outcome of cross-worktree conversation resume when continuing a change console into a different worktree. */
+export interface ConversationResumeInfo {
+  status: "resumed" | "fresh";
+  sourceSessionId?: string;
+  reason?: string;
+}
+
+export type PhaseHandoffState = "preparing" | "stopping-source" | "launching" | "failed";
+
+/** Persistent record for an in-flight or failed phase handoff across worktrees, exposing status and retry. */
+export interface PhaseHandoff {
+  id: string;
+  repoId: string;
+  change: string;
+  action: SessionAction;
+  consoleMode: ConsoleHandoffMode;
+  consoleId: string;
+  sourceSessionId?: string;
+  sourceBranch?: string;
+  destinationBranch: string;
+  destinationWorktreePath: string;
+  state: PhaseHandoffState;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Options accepted when opening or handing off a change session. */
+export interface OpenSessionOptions {
+  carryOver?: boolean;
+  removeDuplicate?: boolean;
+  resolveConflicts?: boolean;
+  endProposal?: boolean;
+  consoleMode?: ConsoleHandoffMode;
+  consoleId?: string;
+  sourceSessionId?: string;
+  confirmEndRunning?: boolean;
+  retryHandoffId?: string;
+}
+
 /** What starting a session answers: the session, and whether its opening prompt carried
  *  `AUTO_MERGE_DOCS_ARCHIVE_INSTRUCTION` or `AUTO_MERGE_DOCS_PROPOSAL_INSTRUCTION`. Always `false` for a session that
  *  was already open and was returned. */
-export type StartResult = Session & { autoMerge: boolean; shipped?: boolean };
+export type StartResult = Session & { autoMerge: boolean; shipped?: boolean; handoff?: PhaseHandoff };
 
 /** What Merge answers: the session and the merged pull request's number and head commit. */
 export type MergeResult = Session & {
@@ -986,6 +1040,18 @@ export interface ChangeSession extends SessionBase {
   repoId: string;
   change: string;
   action: SessionAction;
+  /** Persistent console group identifier; older records without it group under their own `id`. */
+  consoleId?: string;
+  /** 1-based sequence within `consoleId`; older records without it default to 1. */
+  consoleSequence?: number;
+  /** Preceding phase execution in the same console when continued across worktrees. */
+  continuedFromSessionId?: string;
+  /** Profile-scoped conversation identifier, recorded only when the profile identifies an exact conversation. */
+  conversationId?: string;
+  /** Agent profile id that issued `conversationId`; never resumed under a different profile. */
+  conversationIdProfile?: string;
+  /** Outcome of cross-worktree conversation resume when continuing a console into a different worktree. */
+  conversationResume?: ConversationResumeInfo;
   /** Server-issued identity that a phase-completion report must name. */
   managedActionId?: string;
   /** User explicitly confirmed this exact managed action's completion after checking its work. */

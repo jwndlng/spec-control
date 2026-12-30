@@ -193,7 +193,7 @@ export function lifecycleTimelineModel(
   };
 }
 
-export function LifecycleTimeline({ model, documentLink, question, children, draftChildren, deliveryChildren, deliveryActions = {}, archivePrerequisite, completionPhase, completionChildren }: {
+export function LifecycleTimeline({ model, documentLink, question, children, draftChildren, deliveryChildren, deliveryActions = {}, archivePrerequisite, handoffNotices = {}, completionPhase, completionChildren }: {
   model: LifecycleTimelineModel;
   documentLink?: (id: string) => string | undefined;
   question?: { phase: LifecyclePhase; open: () => void };
@@ -201,6 +201,7 @@ export function LifecycleTimeline({ model, documentLink, question, children, dra
   draftChildren?: ComponentChildren;
   deliveryChildren?: ComponentChildren;
   archivePrerequisite?: ComponentChildren;
+  handoffNotices?: Partial<Record<LifecyclePhase, ComponentChildren>>;
   deliveryActions?: Partial<Record<LifecycleDeliveryView["phase"], ComponentChildren>>;
   completionPhase?: LifecyclePhase;
   completionChildren?: ComponentChildren;
@@ -238,6 +239,7 @@ export function LifecycleTimeline({ model, documentLink, question, children, dra
               {phase.label === "Archived" && model.archivePendingDelivery && <small>Archived locally</small>}
               {renderPhaseDelivery(phase.label)}
               {phase.label === "Archived" && archivePrerequisite}
+              {handoffNotices[phase.label] && <div class="lifecycle-phase-handoff">{handoffNotices[phase.label]}</div>}
               {phase.label === model.actionPhase && <section class="lifecycle-phase-action" aria-label={`Available action for ${phase.label}`}>{children}</section>}
               {phase.label === model.draftActionPhase && <section class="lifecycle-phase-action" aria-label="Draft action">{draftChildren}</section>}
               {phase.label === "Drafts" && model.artifacts.length > 0 && <ol class="lifecycle-artifact-segments" aria-label="Draft artifact progress">

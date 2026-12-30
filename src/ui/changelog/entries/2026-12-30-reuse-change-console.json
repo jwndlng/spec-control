@@ -1,0 +1,6 @@
+{
+  "id": "2026-12-30-reuse-change-console",
+  "date": "2026-12-30",
+  "title": "Continue one console across phases",
+  "summary": "In a change's lifecycle timeline, the primary phase action now continues your existing console into the next worktree while the action menu lets you open a fresh console. Previous transcripts, worktrees and pull requests stay preserved, and interrupted handoffs can be retried directly at their checkpoint."
+}

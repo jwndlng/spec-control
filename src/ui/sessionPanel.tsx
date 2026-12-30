@@ -4,7 +4,9 @@ import { FinishChecks } from "./finishChecks.tsx";
 // the agent, exactly as in a terminal window.
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
+import { Fragment } from "preact";
 import { useEffect, useRef, useState } from "preact/hooks";
+import { groupChangeConsoles, sessionConsoleId } from "../shared/consoleGroups.ts";
 import {
   type ChangeSnapshot,
   type ChangeSession,
@@ -271,42 +273,53 @@ export function ConsoleSessionList({ sessions, selected, onSelect }: { sessions:
       }
     });
   if (sessions.length < 2) return null;
+  const groups = groupChangeConsoles(sessions);
+  const multipleConsoles = groups.length > 1;
   return (
     <nav class="detail-files console-sessions" aria-label="Sessions of this change">
       {error && <p role="alert">{error}</p>}
-      {sessions.map((s) => {
-        const badge = sessionBadge(s);
-        return (
-          <div key={s.id} class={`detail-file console-session ${s.id === selected ? "on" : ""}`}>
-            <button
-              type="button"
-              class="console-session-select"
-              aria-current={s.id === selected ? "true" : undefined}
-              title={`${STEP_LABEL[s.action]} · ${s.branch} · ${badge.title}`}
-              onClick={() => onSelect(s.id)}
-            >
-              <span class="console-session-what">{STEP_LABEL[s.action]}</span>
-              <span class="hint mono">{s.branch}</span>
-              <SessionBadgeView badge={badge} />
-            </button>
-            {s.state !== "running" && (
-              <button
-                type="button"
-                class="console-session-remove"
-                aria-label="Remove console"
-                title="Delete this session's record and stored output"
-                disabled={removing}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  void remove(s);
-                }}
-              >
-                ×
-              </button>
-            )}
-          </div>
-        );
-      })}
+      {groups.map((group, groupIndex) => (
+        <Fragment key={group.consoleId}>
+          {(multipleConsoles || group.executions.length > 1) && (
+            <div class="console-group-label">
+              {multipleConsoles ? `Console ${groupIndex + 1}` : `Console · ${group.executions.length} phases`}
+            </div>
+          )}
+          {group.executions.map((s) => {
+            const badge = sessionBadge(s);
+            return (
+              <div key={s.id} class={`detail-file console-session ${s.id === selected ? "on" : ""}`}>
+                <button
+                  type="button"
+                  class="console-session-select"
+                  aria-current={s.id === selected ? "true" : undefined}
+                  title={`${STEP_LABEL[s.action]} · ${s.branch ?? s.worktreePath} · ${badge.title}`}
+                  onClick={() => onSelect(s.id)}
+                >
+                  <span class="console-session-what">{STEP_LABEL[s.action]}</span>
+                  {s.branch && <span class="hint mono">{s.branch}</span>}
+                  <SessionBadgeView badge={badge} />
+                </button>
+                {s.state !== "running" && (
+                  <button
+                    type="button"
+                    class="console-session-remove"
+                    aria-label="Remove console"
+                    title="Delete this session's record and stored output"
+                    disabled={removing}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      void remove(s);
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </Fragment>
+      ))}
     </nav>
   );
 }
@@ -436,6 +449,15 @@ export function ConsolePanel({ session, worktree, of, lifecycleActionsInTimeline
     });
 
   const path = session?.worktreePath ?? tree?.path;
+  const failedHandoff = session
+    ? ui.handoffs.find(
+        (h) =>
+          h.state === "failed" &&
+          h.repoId === session.repoId &&
+          h.change === session.change &&
+          (h.sourceSessionId === session.id || h.consoleId === sessionConsoleId(session)),
+      )
+    : undefined;
   // The session's own folder from its record, or a worktree without one by name: never a path from here.
   const openInEditor = session ? () => api.openEditor(session.id) : tree ? () => api.openWorktreeEditor(tree.repoId, tree.name) : undefined;
   return (
@@ -614,6 +636,36 @@ export function ConsolePanel({ session, worktree, of, lifecycleActionsInTimeline
             )}
         </div>
         {(error ?? session?.error) && <div class="notice danger">{error ?? session?.error}</div>}
+        {session?.conversationResume?.status === "fresh" && (
+          <div class="notice" role="status">
+            <span>{session.conversationResume.reason ?? "Started a new conversation in this worktree. The previous transcript remains available."}</span>
+            {session.conversationResume.sourceSessionId && (
+              <>
+                {" "}
+                <button
+                  type="button"
+                  class="btn sm ghost"
+                  onClick={() => ui.openChangeConsole(session.repoId, session.change, session.conversationResume?.sourceSessionId)}
+                >
+                  Previous transcript
+                </button>
+              </>
+            )}
+          </div>
+        )}
+        {failedHandoff && (
+          <div class="notice danger" role="alert">
+            <span>Handoff to {STEP_LABEL[failedHandoff.action]} failed: {failedHandoff.error ?? "launch failed"}. The previous transcript and worktree remain preserved.</span>{" "}
+            <button
+              type="button"
+              class="btn sm"
+              disabled={acting}
+              onClick={() => act(() => ui.retryHandoff(failedHandoff.id, true))}
+            >
+              Retry {STEP_LABEL[failedHandoff.action]}
+            </button>
+          </div>
+        )}
         {session?.workflowMode === "cli" && <div class="notice" role="status">OpenSpec CLI fallback supplied this action's workflow instructions from the session checkout.</div>}
         {session?.autoEnded && <div class={`notice ${session.autoEnded.removed ? "ok" : "warn"}`}>{autoEndedText(session.autoEnded)}</div>}
         {session?.cleanup && (

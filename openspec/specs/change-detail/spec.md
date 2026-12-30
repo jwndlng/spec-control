@@ -1006,5 +1006,5 @@ The archive checkpoint SHALL show only archive delivery. While an implementation
 - **THEN** the timeline shows that pull request only under Implementing
 
 #### Scenario: Implementation session remains open after merge
-- **WHEN** the implementation pull request has merged and the implementation session is still running
-- **THEN** the archive checkpoint offers to end that session so Archive can start on its own branch
+- **WHEN** the implementation pull request has merged, the merged implementation is available locally, and the implementation session is still running
+- **THEN** the archive checkpoint offers to continue the current change console (or open a fresh console from its menu) in an archive worktree after confirming that the running implementation agent may end

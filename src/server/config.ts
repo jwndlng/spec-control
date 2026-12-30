@@ -148,6 +148,24 @@ const agentProfileSchema = z.object({
     })
     .optional(),
   resumeCommand: z.array(z.string().min(1).refine(noBypass, { message: BYPASS_MESSAGE })).min(1).optional(),
+  crossWorktreeResume: z
+    .object({
+      command: z
+        .array(z.string().min(1).refine(noBypass, { message: BYPASS_MESSAGE }))
+        .min(1)
+        .refine((args) => args.some((a) => a.includes("{conversationId}")), {
+          message: "crossWorktreeResume.command must include {conversationId}",
+        }),
+      startArgs: z
+        .array(z.string().min(1).refine(noBypass, { message: BYPASS_MESSAGE }))
+        .min(1)
+        .refine((args) => args.some((a) => a.includes("{conversationId}")), {
+          message: "crossWorktreeResume.startArgs must include {conversationId}",
+        })
+        .optional(),
+    })
+    .strict()
+    .optional(),
   unsetEnv: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).optional(),
 });
 

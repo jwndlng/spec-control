@@ -6,9 +6,11 @@ import type { ShipPreflight, ShipResult } from "../shared/types.ts";
 // card shows (starter buttons, or a badge that opens the session panel).
 import { createContext, Fragment, type ComponentChildren } from "preact";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "preact/hooks";
-import { changeSessions, isConsole, isIntegration, isProjectConsole, SHIPPABLE_WORK, type AgentAvailability, type ChangeSession, type ChangeSnapshot, type Config, type ConsoleSession, type IntegrationSession, type ProjectConsoleSession, type PullRequest, type Session, type SessionAction, type SessionWorktree, type Snapshot, type EditorAvailability } from "../shared/types.ts";
+import { changeSessions, isConsole, isIntegration, isProjectConsole, SHIPPABLE_WORK, type AgentAvailability, type ChangeSession, type ChangeSnapshot, type Config, type ConsoleHandoffMode, type ConsoleSession, type IntegrationSession, type OpenSessionOptions, type PhaseHandoff, type ProjectConsoleSession, type PullRequest, type Session, type SessionAction, type SessionWorktree, type Snapshot, type EditorAvailability } from "../shared/types.ts";
+import { actionTargetBranch, needsDifferentWorktree } from "../shared/consoleGroups.ts";
 import { api } from "./api.ts";
 import { EndProposalDialog } from "./endProposalDialog.tsx";
+import { PhaseHandoffDialog } from "./phaseHandoffDialog.tsx";
 import { FastForwardDialog, type FastForwardChoice } from "./fastForwardDialog.tsx";
 import { cdCommand, relTime } from "./format.ts";
 import { assignRepoHues, repoTint } from "./repoGroups.ts";
@@ -16,7 +18,7 @@ import { type NextStep, type PullRequestStep, waitingLabel } from "../shared/nex
 import { isProposalPullRequest } from "../shared/pullRequestLink.ts";
 import { runningProposalSession } from "../shared/sessionBranch.ts";
 import { ActionMenu, type ActionItem, type ActionStatus } from "./actionMenu.tsx";
-import { afterStart, agentForChange, agentForRepo, type AutoMergeReport, reportShip, canEndArchivedSession, cardSessionControls, conflictBadge, consoleSteps, editorControl, type EditorControl, endProposalConfirmation, openWork, pullRequestSession, type SessionBadge, nextStepFor, sessionBadge, sessionsEnabledFor, starterSplit, startShowsConsole, type StarterPlace, workBadge, worktreeForChange } from "./sessionState.ts";
+import { afterStart, agentForChange, agentForRepo, type AutoMergeReport, reportShip, canEndArchivedSession, cardSessionControls, conflictBadge, consoleSteps, editorControl, type EditorControl, endProposalConfirmation, openWork, phaseHandoffChoice, phaseHandoffWarning, pullRequestSession, type SessionBadge, nextStepFor, sessionBadge, sessionsEnabledFor, starterSplit, startShowsConsole, type StarterPlace, workBadge, worktreeForChange } from "./sessionState.ts";
 import { boardFrom, changePath, CONSOLE_TAB, parseDetailQuery, routeFromPath, serializeDetailQuery } from "./routes.ts";
 import { currentPath, currentQuery, followInApp, hrefWithQuery, navigate } from "./url.ts";
 
@@ -27,6 +29,8 @@ interface SessionUi {
   snapshot: Snapshot | null;
   /** Sessions of changes: everything about repositories, cards and Open work reads these and only these. */
   sessions: ChangeSession[];
+  /** In-flight or failed cross-worktree phase handoffs reported by the server. */
+  handoffs: PhaseHandoff[];
   /** Main console sessions, newest first; they belong to no repository and are shown only in the console overlay. */
   consoles: ConsoleSession[];
   /** Whether the main console overlay is open. Not part of the route: the console is not a place in the app. */
@@ -81,7 +85,8 @@ interface SessionUi {
    * `endProposal`: the proposal session's Console tab starting the next step, which ends that session first; asks one
    * confirmation while the proposal is not pushed, and a cancelled one starts and ends nothing.
    */
-  start(repoId: string, change: string, action: SessionAction, show: boolean, options?: { carryOver?: boolean; removeDuplicate?: boolean; resolveConflicts?: boolean; endProposal?: boolean }): Promise<string | undefined>;
+  start(repoId: string, change: string, action: SessionAction, show: boolean, options?: OpenSessionOptions): Promise<string | undefined>;
+  retryHandoff(handoffId: string, show?: boolean): Promise<string | undefined>;
   ship(id: string): Promise<void>;
   shippingIds: ReadonlySet<string>;
   saveConfig(config: Config): void;
@@ -89,7 +94,7 @@ interface SessionUi {
 }
 
 const noop = async () => undefined;
-const Context = createContext<SessionUi>({ config: null, snapshot: null, sessions: [], consoles: [], consoleOpen: false, showConsole: () => {}, integrations: [], showIntegration: () => {}, projectConsoles: [], showProjectConsole: () => {}, agents: [], worktrees: [], focusTick: { tick: 0 }, reportUnsent: () => {}, reportAutoMerge: () => {}, requestEnd: () => {}, openPanel: () => {}, openChangeConsole: () => {}, start: noop, ship: noop, shippingIds: new Set(), refresh: noop, saveConfig: () => {} });
+const Context = createContext<SessionUi>({ config: null, snapshot: null, sessions: [], handoffs: [], consoles: [], consoleOpen: false, showConsole: () => {}, integrations: [], showIntegration: () => {}, projectConsoles: [], showProjectConsole: () => {}, agents: [], worktrees: [], focusTick: { tick: 0 }, reportUnsent: () => {}, reportAutoMerge: () => {}, requestEnd: () => {}, openPanel: () => {}, openChangeConsole: () => {}, start: noop, retryHandoff: noop, ship: noop, shippingIds: new Set(), refresh: noop, saveConfig: () => {} });
 
 export const useSessionUi = () => useContext(Context);
 
@@ -143,6 +148,7 @@ export function SessionProvider({
 }) {
   const enabled = config?.agentSessions.enabled === true;
   const [sessions, setSessions] = useState<ChangeSession[]>([]);
+  const [handoffs, setHandoffs] = useState<PhaseHandoff[]>([]);
   const [consoles, setConsoles] = useState<ConsoleSession[]>([]);
   const [integrations, setIntegrations] = useState<IntegrationSession[]>([]);
   const [projectConsoles, setProjectConsoles] = useState<ProjectConsoleSession[]>([]);
@@ -155,6 +161,7 @@ export function SessionProvider({
     try {
       const result = await api.sessions();
       setSessions(changeSessions(result.sessions));
+      setHandoffs(result.handoffs ?? []);
       setConsoles(result.sessions.filter(isConsole));
       setIntegrations(result.sessions.filter(isIntegration));
       setProjectConsoles(result.sessions.filter(isProjectConsole));
@@ -209,10 +216,42 @@ export function SessionProvider({
 
   /** The end-proposal confirmation on screen, and how the start waiting for it goes on. */
   const [endProposalAsk, setEndProposalAsk] = useState<{ change: string; branch?: string; action: SessionAction; warning: string; answer: (ok: boolean) => void }>();
+  /** The phase-handoff confirmation shown before interrupting any running agent in another worktree. */
+  const [handoffAsk, setHandoffAsk] = useState<{
+    change: string;
+    sourceBranch?: string;
+    sourceAction: SessionAction;
+    targetBranch: string;
+    action: SessionAction;
+    consoleMode: ConsoleHandoffMode;
+    warning?: string;
+    answer: (ok: boolean) => void;
+  }>();
 
   const start = useCallback(
-    async (repoId: string, change: string, action: SessionAction, show: boolean, options?: { carryOver?: boolean; removeDuplicate?: boolean; resolveConflicts?: boolean; endProposal?: boolean }) => {
-      if (options?.endProposal) {
+    async (repoId: string, change: string, action: SessionAction, show: boolean, options?: OpenSessionOptions) => {
+      let effectiveOptions: OpenSessionOptions | undefined = options;
+      const handoffMode = options?.consoleMode;
+      if (handoffMode && !options?.confirmEndRunning) {
+        const running = sessions.find((s) => s.repoId === repoId && s.change === change && s.state === "running");
+        if (running && needsDifferentWorktree(action, running, change)) {
+          const warning = phaseHandoffWarning(worktrees.find((w) => w.path === running.worktreePath));
+          const confirmed = await new Promise<boolean>((answer) =>
+            setHandoffAsk({
+              change,
+              sourceBranch: running.branch,
+              sourceAction: running.action,
+              targetBranch: actionTargetBranch(action, change),
+              action,
+              consoleMode: handoffMode,
+              warning,
+              answer,
+            }),
+          );
+          if (!confirmed) return undefined;
+          effectiveOptions = { ...options, confirmEndRunning: true };
+        }
+      } else if (options?.endProposal) {
         // Asked only while the proposal is not pushed: otherwise its kept worktree and branch lose nothing (D2).
         const proposal = runningProposalSession(sessions, repoId, change);
         const warning = endProposalConfirmation(proposal && worktrees.find((w) => w.path === proposal.worktreePath));
@@ -232,8 +271,11 @@ export function SessionProvider({
         }
       }
       try {
-        const into = options?.carryOver || options?.removeDuplicate || options?.resolveConflicts || options?.endProposal ? undefined : nextStepFor(sessions, repoId, change, action).promptSessionId;
-        const session = into ? await api.promptSession(into, action) : await api.openSession(repoId, change, action, options);
+        const isHandoffCall = Boolean(effectiveOptions?.consoleMode || effectiveOptions?.retryHandoffId || effectiveOptions?.confirmEndRunning);
+        const into = effectiveOptions?.carryOver || effectiveOptions?.removeDuplicate || effectiveOptions?.resolveConflicts || effectiveOptions?.endProposal || isHandoffCall
+          ? undefined
+          : nextStepFor(sessions, repoId, change, action).promptSessionId;
+        const session = into ? await api.promptSession(into, action) : await api.openSession(repoId, change, action, effectiveOptions);
         reportAutoMerge((current) => afterStart(current, session.id, session.autoMerge));
         if (into) {
           // Sent under the rules for text sent on the user's behalf: say so when the agent never showed it.
@@ -246,12 +288,32 @@ export function SessionProvider({
         if (show) openConsole(repoId, change, session.id);
         return warningNotSaved;
       } catch (err) {
+        // Refresh so any failed handoff record appears immediately with its Retry control.
+        await refresh();
         // A start that failed has no session and so no panel to report itself in: the reason goes back to the caller,
         // which shows it next to the starter. Not the provider's `error` — the poll clears that within seconds.
         return err instanceof Error ? err.message : String(err);
       }
     },
     [refresh, openConsole, sessions, worktrees, reportUnsent, config, askFastForward, onConfig],
+  );
+
+  const retryHandoff = useCallback(
+    async (handoffId: string, show = true) => {
+      try {
+        const session = await api.retryHandoff(handoffId);
+        reportAutoMerge((current) => afterStart(current, session.id, session.autoMerge));
+        await refresh();
+        if (show && !isConsole(session) && !isIntegration(session) && !isProjectConsole(session)) {
+          openConsole(session.repoId, session.change, session.id);
+        }
+        return undefined;
+      } catch (err) {
+        await refresh();
+        return err instanceof Error ? err.message : String(err);
+      }
+    },
+    [refresh, openConsole],
   );
 
   const [shipResult, setShipResult] = useState<ShipResult>();
@@ -285,8 +347,8 @@ export function SessionProvider({
 
   const shown = consoleOpen && enabled;
   const value = useMemo(
-    () => ({ config, snapshot, sessions, consoles, consoleOpen: shown, showConsole, integrations, integrationId, showIntegration, projectConsoles, projectConsoleRepoId, projectConsoleSetup, showProjectConsole, agents, worktrees, editor, endingId, focusTick, unsentId, reportUnsent, autoMerge, reportAutoMerge, requestEnd, error, openPanel, openChangeConsole: openConsole, start, ship, shippingIds, refresh, saveConfig: onConfig }),
-    [config, snapshot, sessions, consoles, shown, integrations, integrationId, showIntegration, projectConsoles, projectConsoleRepoId, projectConsoleSetup, showProjectConsole, agents, worktrees, editor, endingId, focusTick, unsentId, reportUnsent, autoMerge, error, openPanel, openConsole, start, ship, shippingIds, refresh],
+    () => ({ config, snapshot, sessions, handoffs, consoles, consoleOpen: shown, showConsole, integrations, integrationId, showIntegration, projectConsoles, projectConsoleRepoId, projectConsoleSetup, showProjectConsole, agents, worktrees, editor, endingId, focusTick, unsentId, reportUnsent, autoMerge, reportAutoMerge, requestEnd, error, openPanel, openChangeConsole: openConsole, start, retryHandoff, ship, shippingIds, refresh, saveConfig: onConfig }),
+    [config, snapshot, sessions, handoffs, consoles, shown, integrations, integrationId, showIntegration, projectConsoles, projectConsoleRepoId, projectConsoleSetup, showProjectConsole, agents, worktrees, editor, endingId, focusTick, unsentId, reportUnsent, autoMerge, error, openPanel, openConsole, start, retryHandoff, ship, shippingIds, refresh],
   );
   const answerFastForward = useCallback(
     (choice: FastForwardChoice | undefined) => {
@@ -323,6 +385,21 @@ export function SessionProvider({
           onAnswer={(ok) => {
             endProposalAsk.answer(ok);
             setEndProposalAsk(undefined);
+          }}
+        />
+      )}
+      {handoffAsk && (
+        <PhaseHandoffDialog
+          change={handoffAsk.change}
+          sourceBranch={handoffAsk.sourceBranch}
+          sourceActionLabel={STARTER_LABEL[handoffAsk.sourceAction]}
+          targetBranch={handoffAsk.targetBranch}
+          actionLabel={STARTER_LABEL[handoffAsk.action]}
+          consoleMode={handoffAsk.consoleMode}
+          warning={handoffAsk.warning}
+          onAnswer={(ok) => {
+            handoffAsk.answer(ok);
+            setHandoffAsk(undefined);
           }}
         />
       )}
@@ -577,6 +654,7 @@ export function SessionControls({
   timelineAction,
   holdArchive = false,
   suppressSessionStatus = false,
+  consoleContext,
 }: {
   card: Pick<ChangeSnapshot, "repoId" | "name" | "archived" | "artifacts" | "stage" | "subState" | "blocked">;
   place: StarterPlace;
@@ -587,9 +665,11 @@ export function SessionControls({
   holdArchive?: boolean;
   /** A lifecycle timeline shows phase progress; session status belongs in the Console tab. */
   suppressSessionStatus?: boolean;
+  /** When present (change detail timeline), enables continuing the selected console vs opening a fresh console across worktrees. */
+  consoleContext?: { selectedSessionId?: string; isGit?: boolean };
 }) {
   const ui = useSessionUi();
-  const [starting, setStarting] = useState<SessionAction>();
+  const [starting, setStarting] = useState<string>();
   const [failure, setFailure] = useState<string>();
   if (!sessionsEnabledFor(ui.config, card.repoId)) return null;
 
@@ -600,12 +680,17 @@ export function SessionControls({
   const offered = into ? consoleSteps(ui.config, ui.sessions, card, into) : undefined;
   const endsProposal = (action: SessionAction) => offered?.endFirst.includes(action) === true;
   const offeredActions = offered ? [...offered.into, ...offered.endFirst] : [];
-  const defaultSplit = into ? starterSplit(card, holdArchive ? offeredActions.filter((action) => action !== "archive") : offeredActions, pullRequest) : controls;
+  const filteredStarters = holdArchive ? controls.starters.filter((action) => action !== "archive") : controls.starters;
+  const defaultSplit = into
+    ? starterSplit(card, holdArchive ? offeredActions.filter((action) => action !== "archive") : offeredActions, pullRequest)
+    : holdArchive
+      ? starterSplit(card, filteredStarters, pullRequest)
+      : controls;
   const mainMenu = timelineAction === "main" && !into
-    ? starterSplit(card, controls.starters.filter((action) => action !== "draft"), pullRequest)
+    ? starterSplit(card, filteredStarters.filter((action) => action !== "draft"), pullRequest)
     : defaultSplit;
   const main = timelineAction === "draft"
-    ? controls.starters.includes("draft") ? { kind: "start", action: "draft" } as const : undefined
+    ? filteredStarters.includes("draft") ? { kind: "start", action: "draft" } as const : undefined
     : mainMenu.main;
   const menu = timelineAction === "draft" ? [] : timelineAction === "main" && !into
     ? mainMenu.menu
@@ -616,15 +701,26 @@ export function SessionControls({
   const target = pullRequestSession(ui.sessions, card, pullRequest);
   const proposal = isProposalPullRequest(card, pullRequest);
 
+  const handoffFor = (action: SessionAction) =>
+    consoleContext ? phaseHandoffChoice(ui.sessions, card, action, consoleContext.selectedSessionId, consoleContext.isGit !== false) : { needsHandoff: false };
+
   const starterItem = (action: SessionAction, isMain: boolean): ActionItem => {
-    const ending = endsProposal(action);
-    const hint = ending
-      ? `Ends the proposal session on ${into?.branch} — its worktree and branch are kept — and starts ${STARTER_LABEL[action]} in a new session (${agent?.name})`
-      : into
-        ? `Sends the “${STARTER_LABEL[action]}” prompt to this session’s agent`
-        : `${starterHint(action, card.stage)} (${agent?.name})`;
-    const glyph = into && !ending ? "↳" : action === "fastForward" ? "⏵⏵" : "▶";
+    const handoff = handoffFor(action);
+    const ending = !handoff.needsHandoff && endsProposal(action);
+    const hint = handoff.needsHandoff
+      ? `Continue this console in ${STARTER_LABEL[action]} (${handoff.targetBranch})${handoff.runningToEnd ? "; confirms ending the running agent while preserving its worktree" : ""}`
+      : ending
+        ? `Ends the proposal session on ${into?.branch} — its worktree and branch are kept — and starts ${STARTER_LABEL[action]} in a new session (${agent?.name})`
+        : into
+          ? `Sends the “${STARTER_LABEL[action]}” prompt to this session’s agent`
+          : `${starterHint(action, card.stage)} (${agent?.name})`;
+    const glyph = into && !ending && !handoff.needsHandoff ? "↳" : action === "fastForward" ? "⏵⏵" : "▶";
     const label = ending ? `End proposal session and ${STARTER_LABEL[action].toLowerCase()}` : STARTER_LABEL[action];
+    const startOptions: OpenSessionOptions | undefined = handoff.needsHandoff
+      ? { consoleMode: "continue", consoleId: handoff.consoleId, sourceSessionId: handoff.sourceSession?.id }
+      : ending
+        ? { endProposal: true }
+        : undefined;
     return {
       key: action,
       label: starting === action ? "Starting…" : isMain ? `${glyph} ${label}` : label,
@@ -634,13 +730,33 @@ export function SessionControls({
       onActivate: async () => {
         setStarting(action);
         setFailure(undefined);
-        // On a card nothing runs, so this is always an opening; in the Console tab it is sent into `into`, or — from a
-        // proposal session — opened after ending it, and the new session shown.
-        setFailure(await ui.start(card.repoId, card.name, action, startShowsConsole(place), ending ? { endProposal: true } : undefined));
+        setFailure(await ui.start(card.repoId, card.name, action, startShowsConsole(place), startOptions));
         setStarting(undefined);
       },
     };
   };
+
+  const freshConsoleItem = (action: SessionAction): ActionItem | undefined => {
+    const handoff = handoffFor(action);
+    if (!handoff.needsHandoff) return undefined;
+    const key = `${action}:fresh`;
+    return {
+      key,
+      label: starting === key ? "Starting…" : `${STARTER_LABEL[action]} in fresh console`,
+      title: unavailable ?? `Open a fresh console for ${STARTER_LABEL[action]} (${handoff.targetBranch}); the previous console stays accessible`,
+      disabled: Boolean(unavailable),
+      onActivate: async () => {
+        setStarting(key);
+        setFailure(undefined);
+        setFailure(await ui.start(card.repoId, card.name, action, startShowsConsole(place), {
+          consoleMode: "fresh",
+          sourceSessionId: handoff.sourceSession?.id,
+        }));
+        setStarting(undefined);
+      },
+    };
+  };
+
   const item = (next: NextStep, isMain: boolean): ActionItem | ActionStatus | undefined => {
     if (next.kind === "start") {
       // The timeline already shows this action running at its checkpoint.
@@ -652,10 +768,12 @@ export function SessionControls({
     if (into) return steps?.[next.step];
     return pullRequestItem(next.step, pullRequest, target, (sessionId) => ui.openChangeConsole(card.repoId, card.name, sessionId), proposal);
   };
-  const mainPart = timelineAction === "draft" && controls.starters.includes("draft")
+  const mainPart = timelineAction === "draft" && filteredStarters.includes("draft")
     ? starterItem("draft", true)
     : main ? item(main, true) : undefined;
-  const items = timelineAction === "draft" ? [] : menu.map((m) => item(m, false)).filter((m): m is ActionItem => m !== undefined && !("status" in m));
+  const freshForMain = timelineAction !== "draft" && main?.kind === "start" && mainPart && !("status" in mainPart) ? freshConsoleItem(main.action) : undefined;
+  const menuItems = timelineAction === "draft" ? [] : menu.map((m) => item(m, false)).filter((m): m is ActionItem => m !== undefined && !("status" in m));
+  const items = freshForMain ? [freshForMain, ...menuItems] : menuItems;
   return (
     <>
       {timelineAction !== "draft" && !suppressSessionStatus && shown.map((session) => (

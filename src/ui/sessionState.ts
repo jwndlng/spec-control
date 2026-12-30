@@ -1,11 +1,13 @@
 // Pure helpers for the agent-session UI; free of DOM access at import time so they can be unit-tested.
 import { menuActions, type NextStep, recommendedAction } from "../shared/nextStep.ts";
 import { conflictSignal, type ConflictSignal } from "../shared/conflictSignal.ts";
-import { isImplementationPullRequest, linkedPullRequest } from "../shared/pullRequestLink.ts";
+import { isArchiveBranch, isImplementationPullRequest, linkedPullRequest } from "../shared/pullRequestLink.ts";
+import { actionTargetBranch, needsDifferentWorktree, sessionConsoleId } from "../shared/consoleGroups.ts";
 import { relTime } from "./format.ts";
 import { isEndedProposalSession, isProposalSession, receivingSession } from "../shared/sessionBranch.ts";
 import { mergePending, pullRequestReadiness, readinessDetail } from "../shared/pullRequestReadiness.ts";
-import { availableActions, DEFAULT_EDITOR, editorCommandLine, type EditorAvailability, fastForwardAvailable, isChangeless, OPEN_SESSION_STATES, repoAgentEnabled, SESSION_ACTIONS, SHIPPABLE_WORK, type AgentAvailability, type AgentProfile, type AutoEnded, type ProjectConsoleLike, type ChangeSnapshot, type Config, type RepoSnapshot, type ChangeSession, changeSessions, type ConsoleSession, type PullRequest, type RepoPullRequests, type Session, type SessionAction, type SessionCleanup, type SessionWorktree, type ShipResult, type WorkStatus } from "../shared/types.ts";
+import { availableActions, DEFAULT_EDITOR, editorCommandLine, type EditorAvailability, fastForwardAvailable, isChangeless, OPEN_SESSION_STATES, repoAgentEnabled, SESSION_ACTIONS, SHIPPABLE_WORK, type AgentAvailability, type AgentProfile, type AutoEnded, type ProjectConsoleLike, type ChangeSnapshot, type Config, type PhaseHandoff, type RepoSnapshot, type ChangeSession, changeSessions, type ConsoleSession, type PullRequest, type RepoPullRequests, type Session, type SessionAction, type SessionCleanup, type SessionWorktree, type ShipResult, type WorkStatus } from "../shared/types.ts";
+import type { LifecycleDeliveryView } from "./api.ts";
 import { changeAgentFor } from "../shared/changeAgent.ts";
 
 /** Archived, merged changes may open the existing end-session confirmation from their card. */
@@ -850,4 +852,129 @@ export function editorControl(editor: EditorAvailability | undefined, folder: st
   if (editor && !editor.found) return { enabled: false, title: `${command[0]} was not found — change the editor in Settings`, notFound: command[0] };
   const shown = editorCommandLine(command, folder).map((arg) => (/[\s"']/.test(arg) ? JSON.stringify(arg) : arg));
   return { enabled: true, title: `Opens this folder in your editor: ${shown.join(" ")}` };
+}
+
+/** Warning shown in the phase-handoff confirmation when the running source worktree has local edits or unpushed commits. */
+export function phaseHandoffWarning(worktree: Pick<SessionWorktree, "work"> | undefined): string | undefined {
+  const state = worktree?.work.state;
+  const count = worktree?.work.count ?? 0;
+  if (state === "uncommitted") {
+    return `This worktree has ${count || "uncommitted"} uncommitted file${count === 1 ? "" : "s"}. Ending the agent leaves them untouched in this worktree.`;
+  }
+  if (state === "unpushed") {
+    return `This worktree has ${count || "unpushed"} unpushed commit${count === 1 ? "" : "s"}. Ending the agent keeps the worktree and branch intact.`;
+  }
+  return undefined;
+}
+
+export interface PhaseHandoffChoice {
+  needsHandoff: boolean;
+  consoleId?: string;
+  sourceSession?: ChangeSession;
+  runningToEnd?: ChangeSession;
+  targetBranch?: string;
+}
+
+/**
+ * Whether starting `action` for `card` crosses into a different managed worktree while a change console already exists,
+ * so the UI offers continuing that console as the primary action and opening a fresh console in the action menu.
+ */
+export function phaseHandoffChoice(
+  sessions: readonly ChangeSession[],
+  card: Pick<ChangeSnapshot, "repoId" | "name">,
+  action: SessionAction,
+  selectedSessionId?: string,
+  isGit = true,
+): PhaseHandoffChoice {
+  if (!isGit || action === "custom") return { needsHandoff: false };
+  const mine = consoleSessions([...sessions], card.repoId, card.name).filter((s) => !s.inPlace);
+  if (mine.length === 0) return { needsHandoff: false };
+  const running = mine.find((s) => s.state === "running");
+  const selected = selectedSessionId ? mine.find((s) => s.id === selectedSessionId) : undefined;
+  const sourceSession = running ?? selected ?? mine[0];
+  if (!sourceSession || !needsDifferentWorktree(action, sourceSession, card.name)) return { needsHandoff: false };
+  return {
+    needsHandoff: true,
+    consoleId: sessionConsoleId(sourceSession),
+    sourceSession,
+    ...(running ? { runningToEnd: running } : {}),
+    targetBranch: actionTargetBranch(action, card.name),
+  };
+}
+
+export interface ArchivePrerequisiteState {
+  blocked: boolean;
+  message?: string;
+  legacyArchiveBranch?: string;
+}
+
+/**
+ * Evaluates whether Archive can advance for `change` based on cached PR state, local implementation worktree status,
+ * and whether a legacy archive already sits on the implementation branch.
+ */
+export function archivePrerequisiteNotice(
+  change: Pick<ChangeSnapshot, "name" | "stage" | "archived" | "recorded" | "checkout">,
+  implementationPr: PullRequest | undefined,
+  implementationWorktree: SessionWorktree | undefined,
+  sessions: readonly ChangeSession[],
+  deliveries: readonly LifecycleDeliveryView[],
+): ArchivePrerequisiteState {
+  const legacyArchiveBranch =
+    (change.recorded?.archiveBranch && !isArchiveBranch(change, change.recorded.archiveBranch) ? change.recorded.archiveBranch : undefined)
+    ?? (change.archived && change.checkout && !change.checkout.isMain && change.checkout.branch && !isArchiveBranch(change, change.checkout.branch) ? change.checkout.branch : undefined)
+    ?? sessions.find((s) => s.action === "archive" && !s.inPlace && s.branch && !isArchiveBranch(change, s.branch))?.branch
+    ?? deliveries.find((d) => d.phase === "archive" && d.branch && !isArchiveBranch(change, d.branch))?.branch;
+
+  if (implementationPr?.state === "open" && (change.stage === "done" || change.stage === "archived")) {
+    return {
+      blocked: true,
+      ...(legacyArchiveBranch ? { legacyArchiveBranch } : {}),
+      message: legacyArchiveBranch
+        ? `Legacy archive on ${legacyArchiveBranch} is preserved. Merge #${implementationPr.number} first, then start Archive in an archive worktree.`
+        : `Merge #${implementationPr.number} to archive`,
+    };
+  }
+
+  const implNotInLocalBase = Boolean(
+    implementationWorktree &&
+    (implementationWorktree.work.state === "unpushed" || implementationWorktree.work.state === "pushed"),
+  );
+  if (change.stage === "done" && implementationPr?.state === "merged" && implNotInLocalBase) {
+    return {
+      blocked: true,
+      ...(legacyArchiveBranch ? { legacyArchiveBranch } : {}),
+      message: `Pull or fetch ${implementationWorktree?.work.base ?? "the default branch"} so merged #${implementationPr.number} is available locally before archiving`,
+    };
+  }
+  if (change.stage === "done" && !implementationPr && implNotInLocalBase) {
+    return {
+      blocked: true,
+      ...(legacyArchiveBranch ? { legacyArchiveBranch } : {}),
+      message: `Merge ${implementationWorktree?.branch ?? "implementation"} into ${implementationWorktree?.work.base ?? "the default branch"} before archiving`,
+    };
+  }
+
+  if (legacyArchiveBranch) {
+    return {
+      blocked: false,
+      legacyArchiveBranch,
+      message: `Legacy archive found on ${legacyArchiveBranch}. Its files remain untouched; start Archive to deliver from an archive worktree.`,
+    };
+  }
+
+  return { blocked: false };
+}
+
+/** Compact label for an in-flight or failed phase handoff at a timeline checkpoint. */
+export function handoffStatusLabel(handoff: Pick<PhaseHandoff, "state" | "error">): string {
+  switch (handoff.state) {
+    case "preparing":
+      return "Preparing worktree…";
+    case "stopping-source":
+      return "Ending previous agent…";
+    case "launching":
+      return "Starting phase…";
+    case "failed":
+      return handoff.error ?? "Phase handoff failed";
+  }
 }
