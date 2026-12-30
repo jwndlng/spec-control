@@ -3,24 +3,29 @@
 # next version. A `major` label, added by hand, forces a major bump.
 name-template: "v$RESOLVED_VERSION"
 tag-template: "v$RESOLVED_VERSION"
-change-template: "- $TITLE @$AUTHOR (#$NUMBER)"
+change-template: "- $CHANGE_TITLE $CHANGE_AUTHORS ($CHANGE_REFERENCE)"
 # Keep titles literal: `<`, `*`, `_` and `&` would otherwise be read as markdown or HTML, `@` and `#` as mentions.
 change-title-escapes: '\<*_&@#'
 categories:
   - title: "Features"
-    labels: [feat]
+    semver-increment: minor
+    when:
+      labels: [feat]
   - title: "Bug Fixes"
-    labels: [fix]
+    when:
+      labels: [fix]
   - title: "Maintenance"
-    labels: [chore, refactor, style, perf, test, ci, build]
+    when:
+      labels: [chore, refactor, style, perf, test, ci, build]
   - title: "Documentation"
-    labels: [docs]
-version-resolver:
-  major:
-    labels: [major]
-  minor:
-    labels: [feat]
-  default: patch
+    when:
+      labels: [docs]
+  - type: version-resolver
+    semver-increment: major
+    when:
+      label: major
+  - type: version-resolver
+    semver-increment: patch
 template: |
   ## Changes
 
