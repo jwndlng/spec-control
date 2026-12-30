@@ -4,8 +4,9 @@
 // All of it is invented, like the rest of the sample (see sampleData.ts): every repository, change, branch and path
 // comes from the sample, and terminal output comes from the hand-written transcripts.
 import { blockedReason } from "../../shared/dependencies.ts";
+import { nextConsoleSequence, needsDifferentWorktree, sessionConsoleId } from "../../shared/consoleGroups.ts";
 import { isPlanned } from "../../shared/columns.ts";
-import { availableActions, DEFAULT_EDITOR, isChangeless, isConsole, isIntegration, OPEN_SESSION_STATES, projectConsoleSessions, repoAgentEnabled, type ChangeSession, type Config, type ConsoleSession, type IntegrationSession, type ProjectConsoleLike, type ProjectConsoleSession, type Session, type SessionAction, type AutoMergePromptResult, type PromptResult, type SessionWorktree, type ShipRequest, type ShipResult, SHIPPABLE_WORK, type StartResult, type Snapshot, type WorkStatus, type Worktree } from "../../shared/types.ts";
+import { availableActions, DEFAULT_EDITOR, isChangeless, isConsole, isIntegration, OPEN_SESSION_STATES, projectConsoleSessions, repoAgentEnabled, type ChangeSession, type Config, type ConsoleHandoffMode, type ConsoleSession, type IntegrationSession, type OpenSessionOptions, type PhaseHandoff, type ProjectConsoleLike, type ProjectConsoleSession, type Session, type SessionAction, type AutoMergePromptResult, type PromptResult, type SessionWorktree, type ShipRequest, type ShipResult, SHIPPABLE_WORK, type StartResult, type Snapshot, type WorkStatus, type Worktree } from "../../shared/types.ts";
 import { sessionBranch } from "../../shared/sessionBranch.ts";
 import { ApiError, type TerminalConnection, type TerminalHandlers } from "../api.ts";
 import { DEMO_AGENT, DEMO_ROOT } from "./sampleData.ts";
@@ -20,7 +21,8 @@ const DAY = 24 * HOUR;
 const transcriptOf = (action: SessionAction): TranscriptName => (action === "custom" ? "custom" : action === "fastForward" ? "draft" : action);
 
 /** Same names the dashboard uses for a session's worktree and branch. */
-const worktreeName = (action: SessionAction, change: string) => (action === "archive" ? `archive-${change}` : change);
+const worktreeName = (action: SessionAction, change: string) =>
+  action === "archive" ? `archive-${change}` : action === "draft" ? `docs-${change}` : change;
 export const sessionWorktreePath = (repoId: string, name: string) => `${DEMO_ROOT.replace(/\/[^/]+$/, "")}/.spec-control/worktrees/${repoId}/${name}`;
 /** The main console's default folder, as the dashboard would place it under the demo's home. */
 export const DEMO_CONSOLE_DIR = `${DEMO_ROOT.replace(/\/[^/]+$/, "")}/.spec-control/console`;
@@ -40,12 +42,17 @@ interface Seed {
   ended?: { ago: number; work: WorkStatus; failed?: string };
   /** The agent's hooks report through its state file: while it sits at a question, the badge shows its waiting report. */
   reports?: boolean;
+  /** Optional console membership and sequence for multi-phase console demonstrations. */
+  consoleId?: string;
+  consoleSequence?: number;
+  continuedFrom?: string;
 }
 
 // One of everything the UI distinguishes, spread over the sample's repositories.
 const SEEDS: Seed[] = [
-  // started a minute and a half ago, with several minutes of recording still ahead of it
-  { repo: "atlas-api", change: "add-rate-limiting", action: "implement", transcript: "implement", startedAgo: 1.5 * MINUTE },
+  // started a minute and a half ago, continued in the same console after its proposal phase
+  { repo: "atlas-api", change: "add-rate-limiting", action: "implement", transcript: "implement", startedAgo: 1.5 * MINUTE, consoleId: "console-add-rate-limiting", consoleSequence: 2, continuedFrom: "demo-add-rate-limiting-draft" },
+  { repo: "atlas-api", change: "add-rate-limiting", action: "draft", transcript: "draft", startedAgo: 25 * MINUTE, ended: { ago: 20 * MINUTE, work: { state: "merged", base: "origin/main" } }, consoleId: "console-add-rate-limiting", consoleSequence: 1 },
   { repo: "harbor-web", change: "keyboard-shortcuts", action: "implement", transcript: "implementAsking", startedAgo: 12 * MINUTE },
   // the same question, from an agent whose hooks report it: its badge shows the agent's waiting report
   { repo: "lantern-infra", change: "centralize-log-shipping", action: "implement", transcript: "implementAsking", startedAgo: 30 * MINUTE, reports: true },
@@ -112,7 +119,7 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
 
   /** A change whose branch is already checked out in one of the sample's worktrees is worked on there (adopted). */
   const placeFor = (repoId: string, change: string, action: SessionAction) => {
-    const branch = sessionBranch(action, change);
+    const branch = sessionBranch(action, change, { proposal: action === "draft" });
     const lives = getSnapshot().repos.find((r) => r.id === repoId)?.changes.find((c) => c.name === change && !c.archived)?.checkout;
     const adopted = action !== "archive" && lives !== undefined && !lives.isMain && lives.branch === branch;
     return { branch, adopted, path: adopted ? lives.path : sessionWorktreePath(repoId, worktreeName(action, change)) };
@@ -127,6 +134,7 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
     const position = seed.ended ? { index: steps.length, waiting: false } : positionAfter(steps, seed.startedAgo);
     // a question that has been sitting there: the last output is the question itself
     const quietSince = position.waiting ? createdAt + steps.slice(0, position.index + 1).reduce((t, s) => t + (s.after ?? 0), 0) : started - 5_000;
+    const id = seed.consoleSequence === 1 && seed.consoleId === "console-add-rate-limiting" ? "demo-add-rate-limiting-draft" : `demo-${++counter}`;
     return {
       name: worktreeName(seed.action, seed.change),
       transcript: seed.transcript,
@@ -137,10 +145,22 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
       lastActivityMs: endedAt ?? quietSince,
       reports: seed.reports,
       session: {
-        id: `demo-${++counter}`,
+        id,
         repoId: repo.id,
         change: seed.change,
         action: seed.action,
+        ...(seed.consoleId ? { consoleId: seed.consoleId } : {}),
+        ...(seed.consoleSequence ? { consoleSequence: seed.consoleSequence } : {}),
+        ...(seed.continuedFrom
+          ? {
+              continuedFromSessionId: seed.continuedFrom,
+              conversationResume: {
+                status: "fresh" as const,
+                sourceSessionId: seed.continuedFrom,
+                reason: "Demo Agent starts a new conversation in the destination worktree; the previous transcript remains available.",
+              },
+            }
+          : {}),
         agentId: DEMO_AGENT.id,
         agentName: DEMO_AGENT.name,
         permissionProfile: "minimum",
@@ -291,6 +311,7 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
       const enabled = getConfig().agentSessions.enabled;
       return {
         sessions: enabled ? sessions.map(listed) : [],
+        handoffs: [] as PhaseHandoff[],
         agents: [{ id: DEMO_AGENT.id, name: DEMO_AGENT.name, available: true, path: "/home/demo/bin/demo-agent" }],
         // The demo looks at no machine, so it claims no preset as found: Settings offers them unmarked.
         presets: [],
@@ -300,7 +321,7 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
       };
     },
 
-    open(repoId: string, change: string, action: SessionAction): StartResult {
+    open(repoId: string, change: string, action: SessionAction, options?: OpenSessionOptions): StartResult {
       requireEnabled();
       const repo = getConfig().repos.find((r) => r.id === repoId);
       if (!repo) throw new ApiError(404, "unknown repository");
@@ -312,10 +333,29 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
       const heldBack = action === "implement" ? blockedReason(snapshot) : action === "fastForward" ? blockedReason(snapshot, "Fast-forward") : undefined;
       if (heldBack) throw new ApiError(400, heldBack);
       if (!availableActions(snapshot).includes(action)) throw new ApiError(400, `"${action}" is not available for this change in its current stage`);
-      const existing = sessions.find((s) => s.session.repoId === repoId && s.session.change === change && s.session.state === "running");
-      if (existing) return { ...existing.session, autoMerge: false };
 
+      const changeRecords = sessions.filter((s): s is DemoSession & { session: ChangeSession } => !isChangeless(s.session) && s.session.repoId === repoId && s.session.change === change);
+      const existing = changeRecords.find((s) => s.session.state === "running");
       const place = placeFor(repoId, change, action);
+      const runningDifferent = Boolean(existing && action !== "custom" && existing.session.branch && existing.session.branch !== place.branch);
+      const isHandoff = Boolean(options?.consoleMode || options?.confirmEndRunning || options?.endProposal);
+      if (existing && (!isHandoff || !runningDifferent)) return { ...existing.session, autoMerge: false };
+      if (existing && runningDifferent) {
+        if (!options?.confirmEndRunning && !options?.endProposal) {
+          throw new ApiError(409, `a session for ${change} is running on ${existing.session.branch}; confirm ending it before starting "${action}"`);
+        }
+        end(existing, 0);
+      }
+
+      const sourceRecord = (options?.sourceSessionId ? changeRecords.find((s) => s.session.id === options.sourceSessionId) : undefined)
+        ?? (runningDifferent ? existing : undefined)
+        ?? (options?.consoleId ? changeRecords.find((s) => sessionConsoleId(s.session) === options.consoleId) : undefined)
+        ?? (options?.consoleMode === "continue" ? changeRecords[0] : undefined);
+      const mode: ConsoleHandoffMode = options?.consoleMode ?? "fresh";
+      const id = `demo-${++counter}`;
+      const continuing = mode === "continue" && sourceRecord !== undefined;
+      const consoleId = continuing ? (options?.consoleId ?? sessionConsoleId(sourceRecord.session)) : id;
+      const consoleSequence = continuing ? nextConsoleSequence(changeRecords.map((r) => r.session), consoleId) : 1;
       const at = now();
       const created: DemoSession = {
         name: worktreeName(action, change),
@@ -326,10 +366,22 @@ export function createDemoSessions({ now, getConfig, getSnapshot, integratable, 
         workFrom: 0,
         lastActivityMs: at,
         session: {
-          id: `demo-${++counter}`,
+          id,
           repoId,
           change,
           action,
+          consoleId,
+          consoleSequence,
+          ...(continuing ? { continuedFromSessionId: sourceRecord.session.id } : {}),
+          ...(continuing && needsDifferentWorktree(action, sourceRecord.session, change)
+            ? {
+                conversationResume: {
+                  status: "fresh",
+                  sourceSessionId: sourceRecord.session.id,
+                  reason: "Demo Agent starts a new conversation in the destination worktree; the previous transcript remains available.",
+                },
+              }
+            : {}),
           agentId: DEMO_AGENT.id,
           agentName: DEMO_AGENT.name,
           state: "running",

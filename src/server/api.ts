@@ -622,7 +622,7 @@ async function consoleRoute(state: AppState): Promise<Response> {
     const { session, created } = await state.sessions.openConsole();
     return json(session, created ? 201 : 200);
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
 }
@@ -637,7 +637,7 @@ async function projectConsoleRoute(state: AppState, repoId: string): Promise<Res
     const { session, created } = await state.sessions.openProjectConsole(repoId);
     return json(session, created ? 201 : 200);
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
 }
@@ -649,7 +649,7 @@ async function integrationRoute(state: AppState, req: Request): Promise<Response
     const { session, created } = await startIntegration(state, await readJson(req));
     return json(session, created ? 201 : 200);
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
 }
@@ -675,6 +675,7 @@ async function sessionRoutes(state: AppState, req: Request, url: URL, server?: S
         state.keepAwake?.evaluate(); // with those same reports
         return json({
           sessions: sessions.list(),
+          handoffs: sessions.handoffs(),
           agents: sessions.agents(),
           presets: sessions.presets(),
           worktrees: await sessions.worktrees(),
@@ -690,6 +691,10 @@ async function sessionRoutes(state: AppState, req: Request, url: URL, server?: S
         }
         // Ending the proposal session first is an explicit yes or no, never something merely truthy.
         if (body.endProposal !== undefined && typeof body.endProposal !== "boolean") return json({ error: "endProposal must be a boolean" }, 400);
+        if (body.confirmEndRunning !== undefined && typeof body.confirmEndRunning !== "boolean") return json({ error: "confirmEndRunning must be a boolean" }, 400);
+        if (body.consoleMode !== undefined && body.consoleMode !== "continue" && body.consoleMode !== "fresh") {
+          return json({ error: 'consoleMode must be "continue" or "fresh"' }, 400);
+        }
         // Resolve conflicts reads the repository's cached pull-request list — never a query — and nothing else does.
         return json(await sessions.open(body, body.resolveConflicts === true ? await cachedPullRequests(state, body.repoId) : undefined), 201);
       }
@@ -744,7 +749,7 @@ async function sessionRoutes(state: AppState, req: Request, url: URL, server?: S
       }
     }
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
   return json({ error: "not found" }, 404);
@@ -917,7 +922,7 @@ async function postCreateChange(state: AppState, req: Request, repoId: string): 
   try {
     body = await readJson(req);
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
   const name = body.name;
@@ -1503,7 +1508,7 @@ async function postWorktreeRemove(state: AppState, req: Request): Promise<Respon
   try {
     return json(await state.sessions.removeWorktreeByName(await readJson(req)));
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
 }
@@ -1514,7 +1519,7 @@ async function postWorktreeEditor(state: AppState, req: Request): Promise<Respon
   try {
     return json(await state.sessions.openWorktreeEditor(await readJson(req)));
   } catch (err) {
-    if (err instanceof SessionError) return json({ error: err.message }, err.status);
+    if (err instanceof SessionError) return json({ error: err.message, ...(err.handoff ? { handoff: err.handoff } : {}) }, err.status);
     throw err;
   }
 }

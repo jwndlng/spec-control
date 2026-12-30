@@ -1,4 +1,4 @@
-import { afterAll, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { connect, createServer } from "node:net";
 import { randomBytes } from "node:crypto";
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -9,9 +9,17 @@ import { useTempHome } from "./helpers.ts";
 import { git, tempGitRepo, waitFor } from "./sessionHelpers.ts";
 
 setDefaultTimeout(45_000);
+const root = join(import.meta.dir, "..");
 const home = await useTempHome();
 let repoPath: string | undefined;
 let serverProcess: ReturnType<typeof Bun.spawn> | undefined;
+
+beforeAll(async () => {
+  const build = Bun.spawn(["bun", "run", "build"], { cwd: root, stdout: "pipe", stderr: "pipe" });
+  const buildCode = await build.exited;
+  if (buildCode !== 0) throw new Error(`bun run build failed with exit ${buildCode}`);
+});
+
 afterAll(async () => {
   serverProcess?.kill();
   if (serverProcess) await serverProcess.exited;
@@ -62,16 +70,14 @@ async function terminalRelays(port: number, sessionId: string): Promise<void> {
 }
 
 test("compiled server applies current custom commands on launch and resume and relays terminal output", async () => {
-  const root = join(import.meta.dir, "..");
-  const build = Bun.spawn(["bun", "run", "build"], { cwd: root, stdout: "pipe", stderr: "pipe" });
-  const buildCode = await build.exited;
-  if (buildCode !== 0) throw new Error(`bun run build failed with exit ${buildCode}`);
-
   repoPath = await tempGitRepo();
   const skillPath = ".claude/skills/openspec-apply-change/SKILL.md";
+  const ffSkillPath = ".claude/skills/openspec-ff-change/SKILL.md";
   await mkdir(join(repoPath, dirname(skillPath)), { recursive: true });
+  await mkdir(join(repoPath, dirname(ffSkillPath)), { recursive: true });
   await writeFile(join(repoPath, skillPath), "Project implementation workflow for compiled runtime smoke.");
-  git(repoPath, "add", skillPath);
+  await writeFile(join(repoPath, ffSkillPath), "Project draft workflow for compiled runtime smoke.");
+  git(repoPath, "add", skillPath, ffSkillPath);
   git(repoPath, "commit", "-q", "-m", "add project implementation workflow");
   const repo = newRepoConfig(repoPath, true);
   repo.agent = { enabled: true, permissionProfile: "less-friction", allowedCommands: ["bun run lint"] };
@@ -82,7 +88,7 @@ test("compiled server applies current custom commands on launch and resume and r
   await chmod(fakeAgentPath, 0o755);
   const fakeAgent: AgentProfile = {
     id: "claude", name: "Fake Claude", command: [fakeAgentPath, "{prompt}"],
-    resumeCommand: [fakeAgentPath, "--resumed"], prompts: { implement: "implement {change}" },
+    resumeCommand: [fakeAgentPath, "--resumed"], prompts: { draft: "draft {change}", implement: "implement {change}" },
   };
   const sessions = { ...defaultAgentSessions(), enabled: true, defaultPermissionProfile: "less-friction" as const, agents: [fakeAgent], defaultAgent: fakeAgent.id };
   await saveConfig({ ...defaultConfig(), scanRoots: [repoPath], repos: [repo], agentSessions: sessions });
@@ -121,4 +127,39 @@ test("compiled server applies current custom commands on launch and resume and r
   expect(records.split("RUN").length - 1).toBe(2);
   expect(records.slice(records.lastIndexOf("RUN"))).toContain("Bash(bun run test)");
   await fetch(`${base}/api/sessions/${session.id}/close`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
+
+  // Verify cross-worktree console handoff in the compiled binary: Drafts -> Implementing relays live output and preserves Draft transcript.
+  const draftRes = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ repoId: repo.id, change: "trim-log-noise", action: "draft" }),
+  });
+  expect(draftRes.status, await draftRes.clone().text()).toBe(201);
+  const draft = await draftRes.json() as { id: string; consoleId?: string; branch?: string };
+  expect(draft.branch).toBe("docs/trim-log-noise");
+  await terminalRelays(port, draft.id);
+
+  const handoffRes = await fetch(`${base}/api/sessions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      repoId: repo.id,
+      change: "trim-log-noise",
+      action: "implement",
+      consoleMode: "continue",
+      consoleId: draft.consoleId ?? draft.id,
+      sourceSessionId: draft.id,
+      confirmEndRunning: true,
+    }),
+  });
+  expect(handoffRes.status, await handoffRes.clone().text()).toBe(201);
+  const impl = await handoffRes.json() as { id: string; consoleId?: string; consoleSequence?: number; branch?: string; continuedFromSessionId?: string };
+  expect(impl.branch).toBe("feat/trim-log-noise");
+  expect(impl.consoleId).toBe(draft.consoleId ?? draft.id);
+  expect(impl.consoleSequence).toBe(2);
+  expect(impl.continuedFromSessionId).toBe(draft.id);
+  await terminalRelays(port, impl.id);
+  // Previous Draft transcript remains readable via WebSocket replay after handoff.
+  await terminalRelays(port, draft.id);
+  await fetch(`${base}/api/sessions/${impl.id}/close`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({}) });
 });

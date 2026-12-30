@@ -9,13 +9,14 @@ import { rmSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { blockedReason } from "../../shared/dependencies.ts";
-import { availableActions, changeSessions, pastDraftingReason, isChangeless, isConsole, isIntegration, isProjectConsole, OPEN_SESSION_STATES, projectConsoleSessions, repoAgentEnabled, SESSION_ACTIONS, SHIPPABLE_WORK, type AgentAvailability, type AgentProfile, type ChangeSession, type Config, type ConsoleSession, type IntegrationSession, type MergeResult, type PrTitleConvention, type ProjectConsoleLike, type ProjectConsoleSession, type ChangeSnapshot, type RepoPullRequests, type RepoSnapshot, type Session, type SessionAction, type SessionWorktree, type Snapshot, type WorkStatus, type MergeAsked, type PromptResult, type PullRequest, type RepoConfig, type ShipResult, type AutoMergePromptResult, type StartResult, type SessionCleanup, type StaleCleanupResult } from "../../shared/types.ts";
+import { nextConsoleSequence, needsDifferentWorktree, sessionConsoleId } from "../../shared/consoleGroups.ts";
+import { availableActions, changeSessions, pastDraftingReason, isChangeless, isConsole, isIntegration, isProjectConsole, OPEN_SESSION_STATES, projectConsoleSessions, repoAgentEnabled, SESSION_ACTIONS, SHIPPABLE_WORK, type AgentAvailability, type AgentProfile, type ChangeSession, type Config, type ConsoleHandoffMode, type ConsoleSession, type IntegrationSession, type MergeResult, type OpenSessionOptions, type PhaseHandoff, type PrTitleConvention, type ProjectConsoleLike, type ProjectConsoleSession, type ChangeSnapshot, type RepoPullRequests, type RepoSnapshot, type Session, type SessionAction, type SessionWorktree, type Snapshot, type WorkStatus, type MergeAsked, type PromptResult, type PullRequest, type RepoConfig, type ShipResult, type AutoMergePromptResult, type StartResult, type SessionCleanup, type StaleCleanupResult } from "../../shared/types.ts";
 import { isEndedProposalSession, isProposalSession, proposalBranch, receivingSession, runningProposalSession, sessionBranch } from "../../shared/sessionBranch.ts";
 import { isBranchName, isCleaningUp } from "../cleanup.ts";
 import { isDismissing } from "../dismissChange.ts";
 import { canonicalPath, dashboardHome, worktreesDir } from "../paths.ts";
 import { CHANGE_NAME, LocalRepoSource } from "../source.ts";
-import { resolveModel, agentEnv, agentFor, availability, carryOverPrompt, consoleAgentOf, defaultAgentOf, presetAvailability, integratePrompt, launchCommand, launchWithoutPrompt, mergePrompt, openingPrompt, removeDuplicatePrompt, resolveConflictsPrompt, resumeLaunch, shipPrompt, typedForm, withPermissionArgs, type Launch } from "./agents.ts";
+import { assignsConversationId, crossWorktreeResumeLaunch, resolveModel, agentEnv, agentFor, availability, carryOverPrompt, consoleAgentOf, defaultAgentOf, presetAvailability, integratePrompt, launchCommand, launchWithoutPrompt, mergePrompt, openingPrompt, removeDuplicatePrompt, resolveConflictsPrompt, resumeLaunch, shipPrompt, typedForm, withPermissionArgs, type Launch } from "./agents.ts";
 import { consoleFolderProblem, prepareConsoleFolder } from "./consoleFolder.ts";
 import { editorArgv, EditorError, editorCommand, editorFound, openEditor } from "./editor.ts";
 import type { SessionActivity } from "../activity/events.ts";
@@ -24,11 +25,11 @@ import { ACTIVITY_FILE_ENV, readCompletionReport, readReport, STATE_FILE_ENV, te
 import { SessionStore } from "./store.ts";
 import { submitText, validSubmission, type SubmitOptions } from "./submit.ts";
 import { KILL_GRACE_MS, spawnTerminal, type TerminalProcess } from "./terminal.ts";
-import { baseRef, headCommit, listWorktrees, readWorkStatus, shipsOnlyOpenSpec, WORKTREE_NAME } from "./workStatus.ts";
+import { baseRef, contentIsInBase, headCommit, listWorktrees, readWorkStatus, shipsOnlyOpenSpec, WORKTREE_NAME } from "./workStatus.ts";
 import { currentBranch, defaultBranch, hasLocalBranch, originUrl, worktrees as listCheckouts } from "../git.ts";
 import { frameworkById } from "../frameworks/registry.ts";
 import { conflictSignal } from "../../shared/conflictSignal.ts";
-import { isArchiveBranch, isImplementationPullRequest, mergedImplementation, linkedPullRequest } from "../../shared/pullRequestLink.ts";
+import { isArchiveBranch, isImplementationPullRequest, mergedImplementation, linkedPullRequest, phasePullRequest } from "../../shared/pullRequestLink.ts";
 import { mergeReady, pullRequestReadiness, readinessDetail } from "../../shared/pullRequestReadiness.ts";
 import { BackgroundCleanups, removalOutcome, staleOutcome } from "./backgroundCleanup.ts";
 import { checkWorktreeRemovable, copyChangeIfMissing, ensureWorktree, implementStartPoint, linkedWorktreeOf, NoCommitError, removeWorktree, UnknownBranchError, WorktreeMismatchError, type Removable } from "./worktree.ts";
@@ -93,6 +94,7 @@ export class SessionError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly handoff?: PhaseHandoff,
   ) {
     super(message);
   }
@@ -136,8 +138,21 @@ function typable(prompt: string): string {
 }
 
 /** How a prompt reaches the agent — as an argument, or typed after start-up through `resume` or a command without `{prompt}`. */
-function checkedLaunch(agent: AgentProfile, prompt: string, resume?: string[], model?: string, policy?: import("../../shared/types.ts").AgentPermissionPolicy, extraPermissionArgs: string[] = []): Launch {
-  const launch = resume ? { argv: resume, typed: prompt } : launchCommand(agent, prompt, model);
+function checkedLaunch(
+  agent: AgentProfile,
+  prompt: string,
+  resume?: string[],
+  model?: string,
+  policy?: import("../../shared/types.ts").AgentPermissionPolicy,
+  extraPermissionArgs: string[] = [],
+  conversationId?: string,
+  explicitLaunch?: Launch,
+): Launch {
+  const launch = explicitLaunch
+    ? { ...explicitLaunch, argv: [...explicitLaunch.argv] }
+    : resume
+      ? { argv: resume, typed: prompt }
+      : launchCommand(agent, prompt, model, conversationId);
   if (policy) {
     const adapterArgs = permissionAdapters.resolve(agent.id).preview(agent, policy).args;
     launch.argv = withPermissionArgs(agent, launch.argv, [...adapterArgs, ...extraPermissionArgs]);
@@ -215,6 +230,8 @@ export interface ManagerDeps {
   workflowCommand?: WorkflowCommand;
   /** Test seam for deterministic PR creation outcomes, including a timed-out/unknown remote result. */
   createPullRequest?: typeof createPullRequest;
+  /** Test seam for terminal spawning (used to test launch failure after stopping a source agent). */
+  spawnTerminal?: typeof spawnTerminal;
   /** Test seam; the real delay gives an agent time to draw its prompt before text is typed into it. */
   typePromptDelayMs?: number;
   /** Test seam for `ECHO_WINDOW_MS`. */
@@ -255,6 +272,7 @@ export function defaultShipTitle(
 
 export class SessionManager {
   private sessions = new Map<string, Session>();
+  private handoffsMap = new Map<string, PhaseHandoff>();
   private live = new Map<string, Live>();
   private shipPreviews = new Map<string, { token: string; fingerprint: string; at: number }>();
   /** `end` started by an exit handler and not finished yet: its writes are what `close` and `shutdown` must wait for. */
@@ -262,8 +280,19 @@ export class SessionManager {
   private readonly store: SessionStore;
   private readonly shipping = new Map<string, Promise<ShipResult>>();
   private worktreeCache?: { at: number; list: Promise<SessionWorktree[]> };
+  /** Sessions being stopped as the source of a phase handoff: suppress exit auto-ship while the change lock is held. */
+  private handingOffSourceIds = new Set<string>();
 
-  private async permissionLaunch(session: ChangeSession, agent: AgentProfile, prompt: string, resume?: string[], model?: string, rawArgv?: string[]): Promise<Launch> {
+  private async permissionLaunch(
+    session: ChangeSession,
+    agent: AgentProfile,
+    prompt: string,
+    resume?: string[],
+    model?: string,
+    rawArgv?: string[],
+    conversationId?: string,
+    explicitLaunch?: Launch,
+  ): Promise<Launch> {
     if (!Bun.which(agent.command[0])) throw new SessionError(503, `${agent.name} was not found (${agent.command[0]}); install it or change its command in Settings`);
     const config = this.deps.getConfig();
     const policy = resolvePermissionPolicy(config, session.repoId, session.change);
@@ -271,8 +300,9 @@ export class SessionManager {
     session.permissionProfile ??= profile;
     const resolvedPolicy = { ...policy, profile };
     const adapter = permissionAdapters.resolve(agent.id).preview(agent, resolvedPolicy);
+    if (explicitLaunch) return checkedLaunch(agent, prompt, undefined, model, resolvedPolicy, [], undefined, explicitLaunch);
     if (rawArgv || (resume && prompt === "")) return { argv: withPermissionArgs(agent, rawArgv ?? resume!, adapter.args), ...(prompt ? { typed: typable(prompt) } : {}) };
-    return checkedLaunch(agent, prompt, resume, model, resolvedPolicy);
+    return checkedLaunch(agent, prompt, resume, model, resolvedPolicy, [], conversationId);
   }
   /** Sessions being ended because their auto-merge pull request merged: their end is reported once, as that. */
   private autoEnding = new Set<string>();
@@ -304,6 +334,44 @@ export class SessionManager {
       // A background cleanup cannot outlive the dashboard either: say it was cut off, so the user can confirm it again.
       if (!isChangeless(session) && BackgroundCleanups.markInterrupted(session)) await this.touch(session);
     }
+    let changedHandoffs = false;
+    for (const handoff of await this.store.loadHandoffs()) {
+      if (handoff.state !== "failed") {
+        handoff.state = "failed";
+        handoff.error = "the dashboard stopped while handing off this phase; retry to continue";
+        handoff.updatedAt = new Date().toISOString();
+        changedHandoffs = true;
+      }
+      this.handoffsMap.set(handoff.id, handoff);
+    }
+    if (changedHandoffs) await this.saveHandoffs();
+  }
+
+  handoffs(): PhaseHandoff[] {
+    return [...this.handoffsMap.values()].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  private protectedSessionIds(): Set<string> {
+    const ids = new Set<string>();
+    for (const handoff of this.handoffsMap.values()) {
+      if (handoff.sourceSessionId) ids.add(handoff.sourceSessionId);
+    }
+    return ids;
+  }
+
+  private async saveHandoffs(): Promise<void> {
+    await this.store.saveHandoffs([...this.handoffsMap.values()]);
+  }
+
+  private async clearHandoffsFor(repoId: string, change: string, action?: SessionAction): Promise<void> {
+    let removed = false;
+    for (const [id, handoff] of this.handoffsMap) {
+      if (handoff.repoId === repoId && handoff.change === change && (action === undefined || handoff.action === action)) {
+        this.handoffsMap.delete(id);
+        removed = true;
+      }
+    }
+    if (removed) await this.saveHandoffs();
   }
 
   agents(): AgentAvailability[] {
@@ -393,7 +461,15 @@ export class SessionManager {
    * `pullRequests` is the repository's cached pull-request list as the server holds it; only Resolve conflicts
    * (`resolveConflicts: true`) reads it, and nothing in the request can name a branch or a pull request instead.
    */
-  open(input: { repoId?: unknown; change?: unknown; action?: unknown; carryOver?: unknown; removeDuplicate?: unknown; resolveConflicts?: unknown; endProposal?: unknown }, pullRequests?: RepoPullRequests): Promise<StartResult> {
+  open(input: { repoId?: unknown; change?: unknown; action?: unknown; carryOver?: unknown; removeDuplicate?: unknown; resolveConflicts?: unknown; endProposal?: unknown; consoleMode?: unknown; consoleId?: unknown; sourceSessionId?: unknown; confirmEndRunning?: unknown; retryHandoffId?: unknown }, pullRequests?: RepoPullRequests): Promise<StartResult> {
+    if (input.retryHandoffId !== undefined) {
+      if (typeof input.retryHandoffId !== "string" || !input.retryHandoffId) {
+        return Promise.reject(new SessionError(400, "retryHandoffId must be a non-empty string"));
+      }
+      const existing = this.handoffsMap.get(input.retryHandoffId);
+      if (!existing) return Promise.reject(new SessionError(404, "unknown phase handoff"));
+      return this.withChangeLock(existing.repoId, existing.change, () => this.openNow({ ...input, repoId: existing.repoId, change: existing.change, action: existing.action }, pullRequests));
+    }
     // Taken before anything is awaited; every check runs inside it, so a second open finds the session the first started.
     return this.withChangeLock(input.repoId, input.change, () => this.openNow(input, pullRequests));
   }
@@ -417,14 +493,24 @@ export class SessionManager {
     return session && !isChangeless(session) ? this.withChangeLock(session.repoId, session.change, run) : run();
   }
 
-  private async openNow(input: { repoId?: unknown; change?: unknown; action?: unknown; carryOver?: unknown; removeDuplicate?: unknown; resolveConflicts?: unknown; endProposal?: unknown }, pullRequests?: RepoPullRequests, followupPrompt?: string): Promise<StartResult> {
+  private async openNow(input: { repoId?: unknown; change?: unknown; action?: unknown; carryOver?: unknown; removeDuplicate?: unknown; resolveConflicts?: unknown; endProposal?: unknown; consoleMode?: unknown; consoleId?: unknown; sourceSessionId?: unknown; confirmEndRunning?: unknown; retryHandoffId?: unknown }, pullRequests?: RepoPullRequests, followupPrompt?: string): Promise<StartResult> {
     const config = this.deps.getConfig();
     if (!config.agentSessions.enabled) throw new SessionError(403, "agent sessions are disabled");
-    if (typeof input.change !== "string" || !CHANGE_NAME.test(input.change)) throw new SessionError(400, "invalid change name");
-    if (input.resolveConflicts === true) return this.openToResolve(input.repoId, input.change, pullRequests);
-    if (!SESSION_ACTIONS.includes(input.action as SessionAction)) throw new SessionError(400, "unknown action");
-    const change = input.change;
-    const action = input.action as SessionAction;
+    let retryHandoff: PhaseHandoff | undefined;
+    if (input.retryHandoffId !== undefined) {
+      if (typeof input.retryHandoffId !== "string" || !input.retryHandoffId) throw new SessionError(400, "retryHandoffId must be a non-empty string");
+      retryHandoff = this.handoffsMap.get(input.retryHandoffId);
+      if (!retryHandoff) throw new SessionError(404, "unknown phase handoff");
+      if (retryHandoff.state !== "failed") throw new SessionError(409, "this phase handoff is already in progress");
+    }
+    const rawRepoId = retryHandoff?.repoId ?? input.repoId;
+    const rawChange = retryHandoff?.change ?? input.change;
+    const rawAction = retryHandoff?.action ?? input.action;
+    if (typeof rawChange !== "string" || !CHANGE_NAME.test(rawChange)) throw new SessionError(400, "invalid change name");
+    if (input.resolveConflicts === true) return this.openToResolve(rawRepoId, rawChange, pullRequests);
+    if (!SESSION_ACTIONS.includes(rawAction as SessionAction)) throw new SessionError(400, "unknown action");
+    const change = rawChange;
+    const action = rawAction as SessionAction;
     // Carry-over is an archive session with a prompt of its own (stale-changes spec); nothing else carries anything over.
     const carryOver = input.carryOver === true;
     if (carryOver && action !== "archive") throw new SessionError(400, "only an archive session can carry an archive over");
@@ -436,8 +522,23 @@ export class SessionManager {
     if (input.endProposal !== undefined && typeof input.endProposal !== "boolean") throw new SessionError(400, "endProposal must be a boolean");
     const endProposal = input.endProposal === true;
     if (endProposal && !ENDS_PROPOSAL.includes(action)) throw new SessionError(400, `"${action}" does not end the proposal session`);
+    if (input.confirmEndRunning !== undefined && typeof input.confirmEndRunning !== "boolean") throw new SessionError(400, "confirmEndRunning must be a boolean");
+    const confirmEndRunning = input.confirmEndRunning === true;
+    if (input.consoleMode !== undefined && input.consoleMode !== "continue" && input.consoleMode !== "fresh") {
+      throw new SessionError(400, 'consoleMode must be "continue" or "fresh"');
+    }
+    if (input.consoleId !== undefined && (typeof input.consoleId !== "string" || !input.consoleId.trim())) {
+      throw new SessionError(400, "consoleId must be a non-empty string");
+    }
+    if (input.sourceSessionId !== undefined && (typeof input.sourceSessionId !== "string" || !input.sourceSessionId.trim())) {
+      throw new SessionError(400, "sourceSessionId must be a non-empty string");
+    }
+    const requestedConsoleMode = retryHandoff?.consoleMode ?? (input.consoleMode as ConsoleHandoffMode | undefined);
+    const requestedConsoleId = retryHandoff?.consoleId ?? (input.consoleId as string | undefined);
+    const requestedSourceSessionId = retryHandoff?.sourceSessionId ?? (input.sourceSessionId as string | undefined);
+    const explicitHandoff = requestedConsoleMode !== undefined || retryHandoff !== undefined || confirmEndRunning;
 
-    const repo = config.repos.find((r) => r.id === input.repoId);
+    const repo = config.repos.find((r) => r.id === rawRepoId);
     if (!repo) throw new SessionError(404, "unknown repository");
     if (!repo.enabled) throw new SessionError(409, "the repository is not tracked");
     if (!repoAgentEnabled(repo)) throw new SessionError(403, "agent sessions are switched off for this repository");
@@ -460,33 +561,12 @@ export class SessionManager {
     // A stranded archive exists whatever the change's stage on the main checkout; that is the whole point of carrying it over.
     if (!followupPrompt && !stranded && !duplicate && !availableActions(snapshot).includes(action)) throw new SessionError(400, `"${action}" is not available for this change in its current stage`);
 
-    if (action === "archive" && !stranded && !duplicate) await this.checkArchiveDelivery(snapshot);
-
-    // One open session per change, whatever the action: a change never has two consoles, and Archive is no exception.
-    // Nothing is typed here — a starter for a change whose agent is up goes through `prompt`, which reports whether
-    // the text was submitted; returning the session keeps a double-clicked starter from opening or typing anything
-    // twice. `list()` is newest first, so a process that still holds two running sessions from before this rule
-    // returns the one the user started last. In-place sessions need this as much as worktrees do: their working
-    // directory is the repository folder itself, which no per-worktree rule would have kept a second agent out of.
-    // A session drafting the proposal on its own branch takes only Draft: every other action is refused while it runs,
-    // unless the request asks to end it first (one-console-per-change D1, D2). Custom simply opens the existing console.
-    const existing = action === "custom"
-      ? changeSessions(this.list()).find((s) => s.repoId === repo.id && s.change === change && s.state === "running")
-      : receivingSession(changeSessions(this.list()), repo.id, change, action);
-    // Removing a duplicate starts fresh from the default branch: any open session for the change is refused instead.
-    if (duplicate && this.list().some((s) => s.repoId === repo.id && s.change === change && OPEN_SESSION_STATES.includes(s.state))) {
-      throw new SessionError(409, "a session for this change is running; end it first");
-    }
-    if (existing) return { ...existing, autoMerge: false };
     // A tracked folder without git is a supported repository, it just cannot be isolated: the agent runs in the folder
     // itself. So does a git repository with no commit yet, which has nothing to branch a worktree from. Decided from the
     // scan, never by letting a git command fail — see the agent-sessions spec.
     const inPlace = scanned.isGit === false || scanned.noCommit === true;
-    // In place the change session would share the folder with the project's console or another change: one agent per folder.
-    if (inPlace) {
-      if (this.runningInFolder(repo.path).some(isProjectConsole)) throw new SessionError(409, "the project's console is running in this folder; end it first");
-      this.refuseOtherAgentInFolder(repo.path);
-    }
+    const allChangeSessions = changeSessions(this.list()).filter((s) => s.repoId === repo.id && s.change === change);
+    const runningSession = allChangeSessions.find((s) => s.state === "running");
 
     const layout = frameworkById(scanned.framework)?.layout;
     const originalArchiveBranch = sessionBranch("archive", change);
@@ -498,6 +578,52 @@ export class SessionManager {
     if (duplicate) {
       if (inPlace || !layout) throw new SessionError(409, "a duplicate after archive is removed on a branch of its own");
       if (duplicateBranchExists || duplicate.removeDuplicateBranch) throw new SessionError(409, `the remove-duplicate branch ${duplicateBranch} already exists; Clean up leftovers… removes it once it is merged`);
+    }
+
+    const proposal = action === "draft" && !inPlace;
+    const targetBranch = inPlace ? undefined : (duplicate ? duplicateBranch : sessionBranch(action, change, { proposal }));
+    const runningDifferent = Boolean(
+      !inPlace &&
+      runningSession &&
+      !runningSession.inPlace &&
+      action !== "custom" &&
+      targetBranch &&
+      runningSession.branch !== targetBranch,
+    );
+
+    if (action === "archive" && !stranded && !duplicate) {
+      await this.checkArchiveDelivery(repo.path, snapshot, undefined, !inPlace, runningDifferent ? runningSession?.branch : undefined);
+    }
+
+    // One open session per change, whatever the action: a change never has two consoles.
+    // Outside an explicit cross-worktree handoff, existing direct/idempotent opening rules stay intact.
+    if (duplicate && runningSession) {
+      throw new SessionError(409, "a session for this change is running; end it first");
+    }
+    if (!explicitHandoff && !endProposal) {
+      const existing = action === "custom"
+        ? runningSession
+        : receivingSession(allChangeSessions, repo.id, change, action);
+      if (existing) return { ...existing, autoMerge: false };
+    } else if (runningSession && !runningDifferent) {
+      // Same worktree (or in-place / custom): never spawn a second agent in the same worktree.
+      return { ...runningSession, autoMerge: false };
+    }
+
+    if (runningDifferent && runningSession) {
+      if (isProposalSession(runningSession)) {
+        if (!endProposal && !confirmEndRunning) {
+          throw new SessionError(409, `the proposal of ${change} is being drafted on ${runningSession.branch} in a running session; end it first, or start "${action}" from its console`);
+        }
+      } else if (!confirmEndRunning) {
+        throw new SessionError(409, `a session for ${change} is running on ${runningSession.branch}; confirm ending it before starting "${action}"`);
+      }
+    }
+
+    // In place the change session would share the folder with the project's console or another change: one agent per folder.
+    if (inPlace) {
+      if (this.runningInFolder(repo.path).some(isProjectConsole)) throw new SessionError(409, "the project's console is running in this folder; end it first");
+      this.refuseOtherAgentInFolder(repo.path);
     }
 
     const agent = agentFor(config, repo, change);
@@ -539,48 +665,223 @@ export class SessionManager {
       requireAgent();
     }
 
-    // Every refusal above came first, so a refused request has ended nothing.
-    await this.endProposalFirst(repo.id, change, action, endProposal);
+    // Resolve console membership and source execution before preparing the destination.
+    const explicitSource = requestedSourceSessionId
+      ? allChangeSessions.find((s) => s.id === requestedSourceSessionId)
+      : undefined;
+    if (requestedSourceSessionId && !explicitSource && !retryHandoff) {
+      throw new SessionError(404, "unknown source session for this change");
+    }
+    const consoleSource = requestedConsoleId
+      ? allChangeSessions.find((s) => sessionConsoleId(s) === requestedConsoleId)
+      : undefined;
+    const sourceSession = explicitSource
+      ?? (runningDifferent ? runningSession : undefined)
+      ?? consoleSource
+      ?? (requestedConsoleMode === "continue" ? allChangeSessions[0] : undefined);
 
-    // Decided once, now: switching docs auto-merge later never moves a session to another branch (D1).
-    // Every managed Draft is isolated from implementation work; proposal persistence no longer depends on the optional
-    // documentation merge setting (lifecycle-delivery).
-    const proposal = action === "draft" && !inPlace;
+    const consoleMode: ConsoleHandoffMode = requestedConsoleMode ?? (endProposal && sourceSession ? "continue" : "fresh");
+    const sessionId = randomUUID();
+    const consoleId = consoleMode === "continue" && sourceSession
+      ? (requestedConsoleId ?? sessionConsoleId(sourceSession))
+      : sessionId;
+    const consoleSequence = consoleMode === "continue" && sourceSession
+      ? nextConsoleSequence(allChangeSessions, consoleId)
+      : 1;
+    const continuedFromSessionId = consoleMode === "continue" && sourceSession ? sourceSession.id : undefined;
+
     const now = new Date().toISOString();
+    const destWorktreePath = retryHandoff?.destinationWorktreePath ?? (
+      inPlace ? repo.path : join(worktreesDir(), repo.id, worktreeName(action, change, { proposal, removeDuplicate: duplicateBranch !== originalArchiveBranch }))
+    );
+    const destBranch = retryHandoff?.destinationBranch ?? targetBranch;
+    const isHandoff = Boolean(!inPlace && destBranch && (explicitHandoff || runningDifferent || retryHandoff));
+
+    let handoff: PhaseHandoff | undefined;
+    if (isHandoff && destBranch) {
+      handoff = retryHandoff
+        ? { ...retryHandoff, state: "preparing", error: undefined, updatedAt: now }
+        : {
+            id: randomUUID(),
+            repoId: repo.id,
+            change,
+            action,
+            consoleMode,
+            consoleId,
+            ...(sourceSession ? { sourceSessionId: sourceSession.id, sourceBranch: sourceSession.branch } : {}),
+            destinationBranch: destBranch,
+            destinationWorktreePath: destWorktreePath,
+            state: "preparing",
+            createdAt: now,
+            updatedAt: now,
+          };
+      this.handoffsMap.set(handoff.id, handoff);
+      await this.saveHandoffs();
+    }
+
+    const failHandoffBeforeStop = async () => {
+      if (!handoff) return;
+      if (retryHandoff) {
+        handoff.state = "failed";
+        handoff.updatedAt = new Date().toISOString();
+        await this.saveHandoffs();
+      } else {
+        this.handoffsMap.delete(handoff.id);
+        await this.saveHandoffs();
+      }
+    };
+
+    const failHandoffAfterStop = async (message: string) => {
+      if (!handoff) return;
+      handoff.state = "failed";
+      handoff.error = message;
+      handoff.updatedAt = new Date().toISOString();
+      await this.saveHandoffs();
+    };
+
     const session: ChangeSession = {
-      id: randomUUID(),
+      id: sessionId,
       repoId: repo.id,
       change,
       action,
+      consoleId,
+      consoleSequence,
+      ...(continuedFromSessionId ? { continuedFromSessionId } : {}),
       managedActionId: randomUUID(),
       ...(followupPrompt ? { autoShipSuppressed: true } : {}),
       agentId: agent?.id ?? "server",
       agentName: agent?.name ?? "Server",
       ...(agent ? { permissionProfile: resolvePermissionPolicy(config, repo.id, change).profile } : {}),
       state: "running",
-      worktreePath: inPlace ? repo.path : join(worktreesDir(), repo.id, worktreeName(action, change, { proposal, removeDuplicate: duplicateBranch !== originalArchiveBranch })),
-      ...(inPlace ? { inPlace: true } : { branch: duplicate ? duplicateBranch : sessionBranch(action, change, { proposal }) }),
+      worktreePath: destWorktreePath,
+      ...(inPlace ? { inPlace: true } : { branch: destBranch }),
       createdAt: now,
       updatedAt: now,
       resumable: agent?.resumeCommand !== undefined,
     };
-    if (!inPlace) {
+
+    // Prepare and validate the destination worktree BEFORE stopping any running agent so failures never disturb it.
+    let preparedZeroToken: "archive" | "duplicate" | "carryOver" | undefined;
+    let launch: Launch | undefined;
+    let autoMerge = false;
+    let createdDestWorktree = false;
+    try {
+      if (!inPlace) {
+        const branch = session.branch as string;
+        try {
+          // The change's branch is often already checked out in the worktree where the change was started; git would
+          // refuse a second one, so the session works there. Archiving always gets a worktree and branch of its own.
+          const elsewhere = action === "archive" || retryHandoff ? undefined : await linkedWorktreeOf(repo.path, branch);
+          if (elsewhere && elsewhere !== session.worktreePath) {
+            session.worktreePath = elsewhere;
+            session.adopted = true;
+            if (handoff) handoff.destinationWorktreePath = elsewhere;
+          } else {
+            // Implementation builds on a proposal that has not merged yet, never on its branch (D4).
+            const startPoint = action === "implement" || action === "validate" ? await implementStartPoint(repo.path, change, proposalBranch(change)) : undefined;
+            const ensured = await ensureWorktree(repo.path, session.worktreePath, branch, { startPoint, verify: "branch" });
+            createdDestWorktree = ensured.created;
+          }
+
+          if (isZeroTokenArchive) {
+            preparedZeroToken = "archive";
+          } else if (isZeroTokenDuplicate && duplicate) {
+            preparedZeroToken = "duplicate";
+          } else if (isCarryOverCandidate && stranded) {
+            preparedZeroToken = "carryOver";
+          } else {
+            // The change may live only in some other worktree (on another branch), not in the main checkout. A duplicate is
+            // on the default branch the worktree was made from; nothing is copied into it.
+            if (!duplicate) await copyChangeIfMissing(snapshot.checkout?.path ?? repo.path, session.worktreePath, change);
+          }
+        } catch (err) {
+          throw new SessionError(err instanceof NoCommitError || err instanceof WorktreeMismatchError ? 409 : 500, err instanceof Error ? err.message : String(err));
+        }
+      }
+
+      if (!preparedZeroToken) {
+        if (scanned.framework === "openspec" && ["draft", "implement", "validate", "archive", "fastForward"].includes(action)) {
+          const workflow = await this.checkedOpenSpecWorkflow(session.worktreePath, change, action);
+          session.workflowMode = workflow.mode;
+          prompt = `${prompt ?? ""} ${workflow.instruction} ${completionReportInstruction(session)}`.trim();
+        }
+        // Decided once the worktree exists, so a leftover archive branch with code in it is seen (archive-auto-merge-docs D4).
+        autoMerge = await this.docsAutoMerge(repo, session, action);
+        if (autoMerge) {
+          session.autoMergeAskedAt = new Date().toISOString();
+        }
+        const model = action === "implement" ? snapshot.implementModel ?? resolveModel(config, agent!, action) : resolveModel(config, agent!, action);
+        if (action === "custom") {
+          launch = await this.permissionLaunch(session, agent!, "", undefined, model, launchWithoutPrompt(agent!, model));
+        } else if (!inPlace && consoleMode === "continue" && sourceSession && needsDifferentWorktree(action, sourceSession, change)) {
+          const resumed = crossWorktreeResumeLaunch(agent!, sourceSession, prompt!, model);
+          if (resumed.resumed) {
+            session.conversationId = resumed.conversationId;
+            session.conversationIdProfile = agent!.id;
+            session.conversationResume = { status: "resumed", sourceSessionId: sourceSession.id };
+            launch = await this.permissionLaunch(session, agent!, prompt!, undefined, model, undefined, undefined, resumed.launch);
+          } else {
+            const newConversationId = assignsConversationId(agent!) ? randomUUID() : undefined;
+            if (newConversationId) {
+              session.conversationId = newConversationId;
+              session.conversationIdProfile = agent!.id;
+            }
+            session.conversationResume = { status: "fresh", sourceSessionId: sourceSession.id, reason: resumed.reason };
+            launch = await this.permissionLaunch(session, agent!, prompt!, undefined, model, undefined, newConversationId);
+          }
+        } else {
+          const newConversationId = agent && assignsConversationId(agent) ? randomUUID() : undefined;
+          if (newConversationId) {
+            session.conversationId = newConversationId;
+            session.conversationIdProfile = agent!.id;
+          }
+          launch = await this.permissionLaunch(session, agent!, prompt!, undefined, model, undefined, newConversationId);
+        }
+      }
+    } catch (err) {
+      await failHandoffBeforeStop();
+      throw err;
+    }
+
+    // Destination is prepared and validated. Stop the running source execution only now, preserving its worktree and branch.
+    let sourceStopped = false;
+    const sourceToStop = runningDifferent ? runningSession : (endProposal ? runningProposalSession(allChangeSessions, repo.id, change) : undefined);
+    if (sourceToStop) {
+      if (handoff) {
+        handoff.state = "stopping-source";
+        handoff.updatedAt = new Date().toISOString();
+        await this.saveHandoffs();
+      }
+      this.handingOffSourceIds.add(sourceToStop.id);
+      try {
+        await this.close(sourceToStop.id);
+      } finally {
+        this.handingOffSourceIds.delete(sourceToStop.id);
+      }
+      if (this.get(sourceToStop.id).state === "running") {
+        if (createdDestWorktree && !retryHandoff && !session.adopted) {
+          await removeWorktree(repo.path, session.worktreePath).catch(() => undefined);
+        }
+        await failHandoffBeforeStop();
+        if (isProposalSession(sourceToStop)) {
+          throw new SessionError(409, `the proposal session on ${sourceToStop.branch} did not end; nothing was started`);
+        }
+        throw new SessionError(409, `the session on ${sourceToStop.branch} did not end; nothing was started`);
+      }
+      sourceStopped = true;
+    }
+
+    if (handoff) {
+      handoff.state = "launching";
+      handoff.updatedAt = new Date().toISOString();
+      await this.saveHandoffs();
+    }
+
+    // Server-only Archive / duplicate removal / clean carry-over execute without starting an agent.
+    if (preparedZeroToken) {
       const branch = session.branch as string;
       try {
-        // The change's branch is often already checked out in the worktree where the change was started; git would
-        // refuse a second one, so the session works there. Archiving always gets a worktree and branch of its own.
-        const elsewhere = action === "archive" ? undefined : await linkedWorktreeOf(repo.path, branch);
-        if (elsewhere && elsewhere !== session.worktreePath) {
-          session.worktreePath = elsewhere;
-          session.adopted = true;
-        } else {
-          // Implementation builds on a proposal that has not merged yet, never on its branch (D4).
-          const startPoint = action === "implement" || action === "validate" ? await implementStartPoint(repo.path, change, proposalBranch(change)) : undefined;
-          await ensureWorktree(repo.path, session.worktreePath, branch, { startPoint, verify: "branch" });
-        }
-
-        // 4.1 Zero-token Archive
-        if (isZeroTokenArchive) {
+        if (preparedZeroToken === "archive") {
           await copyChangeIfMissing(snapshot.checkout?.path ?? repo.path, session.worktreePath, change);
           await assertDirectoryNoSymlinks(session.worktreePath, `openspec/changes/${change}`);
 
@@ -592,10 +893,8 @@ export class SessionManager {
 
           await recordBranchInWorktree(session.worktreePath, change, "archive-branch", branch, { archiveDirName: archiveDir });
 
-          const autoMerge = await this.docsAutoMerge(repo, session, action);
-          if (autoMerge) {
-            session.autoMergeAskedAt = new Date().toISOString();
-          }
+          autoMerge = await this.docsAutoMerge(repo, session, action);
+          if (autoMerge) session.autoMergeAskedAt = new Date().toISOString();
 
           this.sessions.set(session.id, session);
           await this.store.saveMeta(session);
@@ -607,21 +906,19 @@ export class SessionManager {
           session.updatedAt = new Date().toISOString();
           await this.store.saveMeta(session);
           this.report(session, { kind: "session-ended", exitCode: 0 });
-          for (const removed of await this.store.prune(this.list())) this.sessions.delete(removed);
+          await this.clearHandoffsFor(repo.id, change, action);
+          for (const removed of await this.store.prune(this.list(), undefined, this.protectedSessionIds())) this.sessions.delete(removed);
           return { ...session, autoMerge, shipped: true };
         }
 
-        // 4.3 Identical Duplicate Removal without agent
-        if (isZeroTokenDuplicate && duplicate) {
+        if (preparedZeroToken === "duplicate" && duplicate) {
           await assertDirectoryNoSymlinks(session.worktreePath, `openspec/changes/${change}`);
           await rm(join(session.worktreePath, "openspec/changes", change), { recursive: true, force: true });
 
           await recordBranchInWorktree(session.worktreePath, change, "archive-branch", branch, { archiveDirName: duplicate.archive });
 
-          const autoMerge = await this.docsAutoMerge(repo, session, action);
-          if (autoMerge) {
-            session.autoMergeAskedAt = new Date().toISOString();
-          }
+          autoMerge = await this.docsAutoMerge(repo, session, action);
+          if (autoMerge) session.autoMergeAskedAt = new Date().toISOString();
 
           this.sessions.set(session.id, session);
           await this.store.saveMeta(session);
@@ -633,12 +930,12 @@ export class SessionManager {
           session.updatedAt = new Date().toISOString();
           await this.store.saveMeta(session);
           this.report(session, { kind: "session-ended", exitCode: 0 });
-          for (const removed of await this.store.prune(this.list())) this.sessions.delete(removed);
+          await this.clearHandoffsFor(repo.id, change, action);
+          for (const removed of await this.store.prune(this.list(), undefined, this.protectedSessionIds())) this.sessions.delete(removed);
           return { ...session, autoMerge, shipped: true };
         }
 
-        // 4.2 Clean Carry-over Archive without agent
-        if (isCarryOverCandidate && stranded) {
+        if (preparedZeroToken === "carryOver" && stranded) {
           const cherryPickRes = await cherryPickWorktreeCommit(session.worktreePath, stranded.commit);
           if (cherryPickRes.ok) {
             const base = await baseRef(repo.path);
@@ -646,10 +943,8 @@ export class SessionManager {
             if (onlyDocs) {
               await recordBranchInWorktree(session.worktreePath, change, "archive-branch", branch);
 
-              const autoMerge = await this.docsAutoMerge(repo, session, action);
-              if (autoMerge) {
-                session.autoMergeAskedAt = new Date().toISOString();
-              }
+              autoMerge = await this.docsAutoMerge(repo, session, action);
+              if (autoMerge) session.autoMergeAskedAt = new Date().toISOString();
 
               this.sessions.set(session.id, session);
               await this.store.saveMeta(session);
@@ -661,42 +956,52 @@ export class SessionManager {
               session.updatedAt = new Date().toISOString();
               await this.store.saveMeta(session);
               this.report(session, { kind: "session-ended", exitCode: 0 });
-              for (const removed of await this.store.prune(this.list())) this.sessions.delete(removed);
+              await this.clearHandoffsFor(repo.id, change, action);
+              for (const removed of await this.store.prune(this.list(), undefined, this.protectedSessionIds())) this.sessions.delete(removed);
               return { ...session, autoMerge, shipped: true };
             }
           } else {
             await abortWorktreeCherryPick(session.worktreePath);
           }
           requireAgent();
+          await copyChangeIfMissing(snapshot.checkout?.path ?? repo.path, session.worktreePath, change);
+          if (scanned.framework === "openspec") {
+            const workflow = await this.checkedOpenSpecWorkflow(session.worktreePath, change, action);
+            session.workflowMode = workflow.mode;
+            prompt = `${prompt ?? ""} ${workflow.instruction} ${completionReportInstruction(session)}`.trim();
+          }
+          autoMerge = await this.docsAutoMerge(repo, session, action);
+          if (autoMerge) session.autoMergeAskedAt = new Date().toISOString();
+          const model = resolveModel(config, agent!, action);
+          launch = await this.permissionLaunch(session, agent!, prompt!, undefined, model);
         }
-
-        // The change may live only in some other worktree (on another branch), not in the main checkout. A duplicate is
-        // on the default branch the worktree was made from; nothing is copied into it.
-        if (!duplicate) await copyChangeIfMissing(snapshot.checkout?.path ?? repo.path, session.worktreePath, change);
       } catch (err) {
-        throw new SessionError(err instanceof NoCommitError || err instanceof WorktreeMismatchError ? 409 : 500, err instanceof Error ? err.message : String(err));
+        const message = err instanceof Error ? err.message : String(err);
+        if (handoff && (sourceStopped || retryHandoff)) {
+          await failHandoffAfterStop(message);
+          throw new SessionError(err instanceof SessionError ? err.status : 500, message, handoff);
+        }
+        await failHandoffBeforeStop();
+        throw err instanceof SessionError ? err : new SessionError(500, message);
       }
     }
-    if (scanned.framework === "openspec" && ["draft", "implement", "validate", "archive", "fastForward"].includes(action) && !isZeroTokenArchive && !isZeroTokenDuplicate) {
-      const workflow = await this.checkedOpenSpecWorkflow(session.worktreePath, change, action);
-      session.workflowMode = workflow.mode;
-      prompt = `${prompt ?? ""} ${workflow.instruction} ${completionReportInstruction(session)}`.trim();
-    }
-    // Decided once the worktree exists, so a leftover archive branch with code in it is seen (archive-auto-merge-docs D4).
-    const autoMerge = await this.docsAutoMerge(repo, session, action);
-    if (autoMerge) {
-      session.autoMergeAskedAt = new Date().toISOString();
-    }
-    // Final only now: refused before the session is registered; a worktree just made stays, as any without a record.
-    const model = action === "implement" ? snapshot.implementModel ?? resolveModel(config, agent!, action) : resolveModel(config, agent!, action);
-    const launch: Launch = action === "custom"
-      ? await this.permissionLaunch(session, agent!, "", undefined, model, launchWithoutPrompt(agent!, model))
-      : await this.permissionLaunch(session, agent!, prompt!, undefined, model);
+
     this.sessions.set(session.id, session);
     await this.store.saveMeta(session);
-    this.start(session, launch.argv, agentEnv(agent!, process.env), launch.typed);
-    if (session.state === "running") this.report(session, { kind: "session-started", action, agentName: session.agentName });
-    for (const removed of await this.store.prune(this.list())) this.sessions.delete(removed);
+    this.start(session, launch!.argv, agentEnv(agent!, process.env), launch!.typed);
+    if (session.state === "failed" && handoff && (sourceStopped || retryHandoff || isHandoff)) {
+      this.sessions.delete(session.id);
+      this.live.delete(session.id);
+      await this.store.delete(session.id).catch(() => undefined);
+      const message = session.error ?? "could not start the agent";
+      await failHandoffAfterStop(message);
+      throw new SessionError(500, message, handoff);
+    }
+    if (session.state === "running") {
+      this.report(session, { kind: "session-started", action, agentName: session.agentName });
+      await this.clearHandoffsFor(repo.id, change, action);
+    }
+    for (const removed of await this.store.prune(this.list(), undefined, this.protectedSessionIds())) this.sessions.delete(removed);
     return { ...session, autoMerge };
   }
 
@@ -1163,9 +1468,33 @@ export class SessionManager {
     return promise;
   }
 
+  private async gitRead(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
+    try {
+      const proc = Bun.spawn(["git", ...args], {
+        cwd,
+        stdout: "pipe",
+        stderr: "ignore",
+        stdin: "ignore",
+        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      });
+      const out = (await new Response(proc.stdout).text()).trim();
+      return { ok: (await proc.exited) === 0, out };
+    } catch {
+      return { ok: false, out: "" };
+    }
+  }
+
+  private async refContainedInBase(repoPath: string, base: string, ref: string): Promise<boolean> {
+    if ((await this.gitRead(repoPath, ["merge-base", "--is-ancestor", ref, base])).ok) return true;
+    return contentIsInBase(repoPath, base, ref);
+  }
+
   private async checkArchiveDelivery(
+    repoPath: string,
     change: Pick<ChangeSnapshot, "repoId" | "name" | "created" | "recorded" | "branchMatch">,
     reuseBranch?: string,
+    verifyLocalBase = false,
+    sourceBranch?: string,
   ): Promise<void> {
     const implementation = (await this.deps.listPullRequests?.(change.repoId) ?? [])
       .filter((pr) => isImplementationPullRequest(change, pr));
@@ -1175,6 +1504,41 @@ export class SessionManager {
     if (open) throw new SessionError(409, `Merge implementation PR #${open.number} before archiving.`);
     if (reuseBranch && implementation.some((pr) => pr.head === reuseBranch)) {
       throw new SessionError(409, "Start Archive in its own session after ending the implementation session.");
+    }
+    if (!verifyLocalBase) return;
+
+    const mergedPr = phasePullRequest(change, "implementation", implementation);
+    const base = await baseRef(repoPath);
+    if (mergedPr?.state === "merged") {
+      if (!base) {
+        throw new SessionError(409, `Cannot verify that the local default branch contains merged implementation PR #${mergedPr.number}; fetch or pull first.`);
+      }
+      if (mergedPr.headOid && /^[0-9a-f]{40}$/.test(mergedPr.headOid)) {
+        const hasCommit = (await this.gitRead(repoPath, ["rev-parse", "--verify", "--quiet", `${mergedPr.headOid}^{commit}`])).ok;
+        if (!hasCommit) {
+          throw new SessionError(409, `Implementation PR #${mergedPr.number} is merged, but its commit is not in ${base} locally yet; fetch or pull first.`);
+        }
+        if (!(await this.refContainedInBase(repoPath, base, mergedPr.headOid))) {
+          throw new SessionError(409, `Implementation PR #${mergedPr.number} is merged, but ${base} does not contain it locally yet; fetch or pull first.`);
+        }
+      }
+      if (mergedPr.head && (await this.gitRead(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${mergedPr.head}`])).ok) {
+        if (!(await this.refContainedInBase(repoPath, base, `refs/heads/${mergedPr.head}`))) {
+          throw new SessionError(409, `Implementation PR #${mergedPr.number} is merged, but ${base} does not contain ${mergedPr.head} locally yet; fetch or pull first.`);
+        }
+      }
+      return;
+    }
+
+    const candidateBranch = sourceBranch && sourceBranch !== proposalBranch(change.name) && !isArchiveBranch(change, sourceBranch)
+      ? sourceBranch
+      : change.recorded?.branch && isImplementationPullRequest(change, { head: change.recorded.branch })
+        ? change.recorded.branch
+        : sessionBranch("implement", change.name);
+    if (candidateBranch && base && (await this.gitRead(repoPath, ["show-ref", "--verify", "--quiet", `refs/heads/${candidateBranch}`])).ok) {
+      if (!(await this.refContainedInBase(repoPath, base, `refs/heads/${candidateBranch}`))) {
+        throw new SessionError(409, `Cannot verify that ${base} contains the merged implementation from ${candidateBranch}; merge and pull or fetch the default branch before archiving.`);
+      }
     }
   }
 
@@ -1197,7 +1561,8 @@ export class SessionManager {
     const scanned = this.deps.getSnapshot().repos.find((r) => r.id === session.repoId);
     const change = scanned?.changes.find((c) => c.name === session.change) ?? { name: session.change, repoId: session.repoId };
     if (session.action === "archive" && !isArchiveBranch(change, session.branch)) {
-      await this.checkArchiveDelivery(change, session.branch);
+      await this.checkArchiveDelivery(repo.path, change, session.branch);
+      throw new SessionError(409, `Archive can only ship from its own archive worktree, not from ${session.branch ?? "the implementation branch"}. Start Archive to create an archive worktree.`);
     }
     const { work } = await readWorkStatus(repo.path, session.worktreePath);
     if (!SHIPPABLE_WORK.includes(work.state)) throw new SessionError(409, `there is nothing to ship (${work.state})`);
@@ -1585,7 +1950,11 @@ export class SessionManager {
    * git. Nothing is created and no git command that writes runs for it — only Archive's read-only docs-only check, in
    * a project with Docs auto-merge on; what the agent then does there is the agent's own doing.
    */
-  async prompt(id: string, input: { action?: unknown }): Promise<AutoMergePromptResult> {
+  prompt(id: string, input: { action?: unknown }): Promise<AutoMergePromptResult> {
+    return this.lockedFor(id, () => this.promptNow(id, input));
+  }
+
+  private async promptNow(id: string, input: { action?: unknown }): Promise<AutoMergePromptResult> {
     const session = this.get(id);
     if (isChangeless(session)) throw new SessionError(409, notAChange(session));
     const config = this.deps.getConfig();
@@ -1610,7 +1979,8 @@ export class SessionManager {
     // The proposal's session drafts and nothing else: implementing there would put code into the proposal pull request.
     if (action !== "draft" && isProposalSession(session)) throw new SessionError(409, `this session drafts the proposal on ${session.branch}; start "${action}" as a session of its own`);
     if (action === "archive" && !session.inPlace && !isArchiveBranch(change, session.branch)) {
-      await this.checkArchiveDelivery(change, session.branch);
+      const repoPath = config.repos.find((r) => r.id === session.repoId)?.path ?? "";
+      await this.checkArchiveDelivery(repoPath, change, session.branch);
     }
     // Archive sent here runs where this session runs — often an Implement worktree with code in it, which the check sees.
     const repo = config.repos.find((r) => r.id === session.repoId);
@@ -1922,7 +2292,7 @@ export class SessionManager {
     this.live.set(session.id, live);
     let proc: TerminalProcess;
     try {
-      proc = spawnTerminal({ argv, cwd: session.worktreePath, env, onData: (chunk) => this.onOutput(session, live, chunk) });
+      proc = (this.deps.spawnTerminal ?? spawnTerminal)({ argv, cwd: session.worktreePath, env, onData: (chunk) => this.onOutput(session, live, chunk) });
     } catch (err) {
       session.state = "failed";
       session.error = `could not start the agent: ${err instanceof Error ? err.message : String(err)}`;
@@ -2060,6 +2430,7 @@ export class SessionManager {
       exitCode === 0 &&
       !error &&
       !this.autoEnding.has(session.id) &&
+      !this.handingOffSourceIds.has(session.id) &&
       !isChangeless(session) &&
       !session.inPlace
     ) {

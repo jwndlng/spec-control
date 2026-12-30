@@ -832,7 +832,8 @@ export function createDemoApi({ now = Date.now, latencyMs = 150, clock }: DemoAp
         ? new Promise((_, reject) => setTimeout(() => reject(new ApiError(503, "the demo does not start sessions on a pull request's branch")), latencyMs))
         : options?.removeDuplicate
           ? new Promise((_, reject) => setTimeout(() => reject(new ApiError(503, "the demo does not start a session to remove a duplicate")), latencyMs))
-          : attempt(() => demoSessions.open(repoId, change, action)),
+          : attempt(() => demoSessions.open(repoId, change, action, options)),
+    retryHandoff: () => failing(() => { throw new ApiError(404, "unknown phase handoff"); }),
     openConsole: () => attempt(() => demoSessions.openConsole()),
     openProjectConsole: (repoId) => attempt(() => demoSessions.openProjectConsole(repoId)),
     startIntegration: (path) => attempt(() => demoSessions.openIntegration(path)),

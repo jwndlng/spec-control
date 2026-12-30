@@ -10,7 +10,7 @@ import { CopyButton, CopyRefButton, Meter } from "./kanban.tsx";
 import { type LinkResolver, renderMarkdown } from "./markdown.tsx";
 import { backTarget, CONSOLE_TAB, PROMPT_TAB, changePath, type DetailQuery, parseDetailQuery, repoPath, serializeDetailQuery } from "./routes.ts";
 import { ConsolePanel, ConsoleSessionList, ResolveConflicts, ShipOperationStatus } from "./sessionPanel.tsx";
-import { consoleAvailable, consoleSession, consoleSessions, consoleTabAvailable, lifecycleSession } from "./sessionState.ts";
+import { archivePrerequisiteNotice, consoleAvailable, consoleSession, consoleSessions, consoleTabAvailable, handoffStatusLabel, lifecycleSession } from "./sessionState.ts";
 import { useSessionUi } from "./sessions.tsx";
 import { isComplete } from "../shared/columns.ts";
 import { promptBody } from "./boardMarks.ts";
@@ -25,7 +25,7 @@ import { deletedFilesNotice, dismissedNotice, dismissOffer } from "./dismissStat
 import { checkoutHint, daysSince, leftoverHint, pendingArchiveHint, relTime, splitPathLabel } from "./format.ts";
 import { currentQuery, followInApp, href, hrefWithQuery, navigate, onRouteChange, replaceQuery } from "./url.ts";
 import { dismissActiveSelect } from "./select.tsx";
-import { phaseReadyForVerification, LifecycleTimeline, lifecycleTimelineModel, shouldShowDirectShipAction, visibleLifecycleDeliveries } from "./lifecycleTimeline.tsx";
+import { phaseReadyForVerification, LifecycleTimeline, lifecycleTimelineModel, shouldShowDirectShipAction, visibleLifecycleDeliveries, type LifecyclePhase } from "./lifecycleTimeline.tsx";
 import { SessionControls, ShipButton } from "./sessions.tsx";
 import { isArchiveBranch, isImplementationPullRequest, linkedPullRequest, phasePullRequest } from "../shared/pullRequestLink.ts";
 
@@ -629,6 +629,8 @@ export function ChangeDetail({
   const [deliveries, setDeliveries] = useState<LifecycleDeliveryView[]>([]);
   const [deliveryError, setDeliveryError] = useState<string>();
   const [retryingDelivery, setRetryingDelivery] = useState<string>();
+  const [retryingHandoff, setRetryingHandoff] = useState<string>();
+  const [handoffError, setHandoffError] = useState<string>();
   const [confirmingPhase, setConfirmingPhase] = useState(false);
   const [confirmedActionId, setConfirmedActionId] = useState<string>();
   const [acceptingArchive, setAcceptingArchive] = useState(false);
@@ -834,13 +836,6 @@ export function ChangeDetail({
   const implementationPr = phasePullRequest(change, "implementation", remote?.pullRequests)
     ?? (linkedPr && isImplementationPullRequest(change, linkedPr) ? linkedPr : undefined);
   const checkpointPr = implementationPr?.state === "open" ? implementationPr : linkedPr;
-  const archiveBlocked = implementationPr?.state === "open" && (change.stage === "done" || change.stage === "archived");
-  const archiveHandoff = change.stage === "done" && implementationPr && implementationPr.state !== "open" &&
-    activeSession?.branch === implementationPr.head ? activeSession : undefined;
-  const lifecycleAction = (session: ChangeSession | undefined) =>
-    session?.action === "archive" && (archiveBlocked || archiveHandoff) && !isArchiveBranch(change, session.branch) ? undefined : session?.action;
-  const activeAction = activeSession && !activeSession.waitingReportedAt ? lifecycleAction(activeSession) : undefined;
-  const workingPhase = activeAction === "draft" ? "Drafts" : activeAction === "implement" || activeAction === "fastForward" ? "Implementing" : activeAction === "archive" ? "Archived" : activeAction === "validate" ? "Done" : undefined;
   const relevantSessions = sessions
     .filter((session) => session.repoId === repoId && session.change === changeName && ["draft", "implement", "fastForward", "validate", "archive"].includes(session.action))
     .filter((session) => !change.created || Date.parse(session.createdAt) >= Date.parse(change.created))
@@ -851,8 +846,71 @@ export function ChangeDetail({
   const implementationSession = relevantSessions.find((session) => session.action === "implement" || session.action === "fastForward")
     ?? (shownSession?.action === "custom" || shownSession?.action === "validate" ? shownSession : undefined);
   const implementationWorktree = implementationSession && worktrees.find((tree) => tree.path === implementationSession.worktreePath);
+  const archivePrereq = archivePrerequisiteNotice(change, implementationPr, implementationWorktree, relevantSessions, deliveries);
+  const lifecycleAction = (session: ChangeSession | undefined) =>
+    session?.action === "archive" && !isArchiveBranch(change, session.branch) && !session.inPlace ? undefined : session?.action;
+  const activeAction = activeSession && !activeSession.waitingReportedAt ? lifecycleAction(activeSession) : undefined;
+  const workingPhase = activeAction === "draft" ? "Drafts" : activeAction === "implement" || activeAction === "fastForward" ? "Implementing" : activeAction === "archive" ? "Archived" : activeAction === "validate" ? "Done" : undefined;
   const latestLifecycleAction = lifecycleAction(relevantSessions[0]);
   const progressPhase = latestLifecycleAction === "draft" ? "Drafts" : latestLifecycleAction === "implement" || latestLifecycleAction === "fastForward" ? "Implementing" : latestLifecycleAction === "validate" ? "Done" : latestLifecycleAction === "archive" ? "Archived" : undefined;
+  const changeHandoffs = ui.handoffs.filter((h) => h.repoId === repoId && h.change === changeName);
+  const handoffPhaseOf = (action: ChangeSession["action"]): LifecyclePhase =>
+    action === "draft" ? "Drafts" : action === "archive" ? "Archived" : action === "validate" ? "Done" : "Implementing";
+  const handoffNotices: Partial<Record<LifecyclePhase, ComponentChildren>> = {};
+  for (const handoff of changeHandoffs) {
+    const phase = handoffPhaseOf(handoff.action);
+    if (handoffNotices[phase]) continue;
+    handoffNotices[phase] = handoff.state === "failed" ? (
+      <>
+        <small class="lifecycle-handoff-error" role="alert">{handoffStatusLabel(handoff)}</small>
+        <div class="lifecycle-handoff-actions">
+          <button
+            type="button"
+            class="btn sm"
+            disabled={retryingHandoff !== undefined}
+            onClick={async () => {
+              setRetryingHandoff(handoff.id);
+              setHandoffError(await ui.retryHandoff(handoff.id, true));
+              setRetryingHandoff(undefined);
+            }}
+          >
+            {retryingHandoff === handoff.id ? "Retrying…" : `Retry ${handoff.action === "archive" ? "Archive" : handoff.action === "implement" ? "Implement" : handoff.action}`}
+          </button>
+          {handoff.sourceSessionId && hasConsole && (
+            <button
+              type="button"
+              class="btn sm ghost"
+              onClick={() => setQuery({ artifact: CONSOLE_TAB, session: handoff.sourceSessionId, file: undefined })}
+            >
+              Previous transcript
+            </button>
+          )}
+        </div>
+      </>
+    ) : (
+      <small role="status">{handoffStatusLabel(handoff)}</small>
+    );
+  }
+  for (const [phase, session] of [["Implementing", implementationSession], ["Archived", archiveSession]] as const) {
+    if (handoffNotices[phase] || !session || session.conversationResume?.status !== "fresh") continue;
+    const prevId = session.conversationResume.sourceSessionId;
+    handoffNotices[phase] = (
+      <>
+        <small role="status">New conversation started — previous transcript available</small>
+        {prevId && hasConsole && (
+          <div class="lifecycle-handoff-actions">
+            <button
+              type="button"
+              class="btn sm ghost"
+              onClick={() => setQuery({ artifact: CONSOLE_TAB, session: prevId, file: undefined })}
+            >
+              Previous transcript
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
   const localOnly = repo?.isGit === false || remote?.reason === "not on GitHub";
   const timelineModel = lifecycleTimelineModel(change, change.artifacts, deliveries, change.archived ? undefined : checkpointPr, remote?.pullRequests ?? [], workingPhase, progressPhase, {
     unavailable: remote?.status === "failed" || remote?.status === "unavailable", localOnly, fetchedAt: remote?.fetchedAt,
@@ -925,9 +983,8 @@ export function ChangeDetail({
           {!refreshFailed && (!prOwner || prOwner === "implementation") && timelineModel.pullRequest.state !== "merged" && <ResolveConflicts change={change} compact />}
         </>
       }
-        archivePrerequisite={archiveBlocked ? <small>Merge #{implementationPr.number} to archive</small>
-          : archiveHandoff ? <button type="button" class="btn sm" onClick={() => ui.requestEnd(archiveHandoff.id)}>End implementation session to archive</button>
-            : undefined}
+        archivePrerequisite={archivePrereq.message ? <small class="lifecycle-prerequisite">{archivePrereq.message}</small> : undefined}
+        handoffNotices={handoffNotices}
         deliveryActions={{
           proposal: deliveryFor("proposal")?.recovery.includes("retry") && <button type="button" class="btn sm" disabled={retryingDelivery !== undefined} onClick={() => { const item = deliveryFor("proposal"); if (item) void retryDelivery(item); }}>{retryingDelivery === deliveryFor("proposal")?.id ? "Retrying…" : "Retry delivery"}</button>,
           archive: <>
@@ -943,17 +1000,19 @@ export function ChangeDetail({
           suppressSessionStatus
           pullRequest={checkpointPr}
           into={activeSession}
-          holdArchive={Boolean(archiveHandoff)}
+          holdArchive={archivePrereq.blocked}
+          consoleContext={{ selectedSessionId: shownSession?.id, isGit: repo.isGit !== false && !repo.noCommit }}
           timelineAction={timelineModel.draftActionPhase && !activeSession ? "main" : undefined}
         />}
       </LifecycleTimeline>
-      {(deliveryError || (activeSession?.action === "archive" && activeSession.managedActionId && change.archived && change.tasks && change.tasks.total > change.tasks.done)) && <section class="notice lifecycle-delivery" aria-label="Lifecycle delivery">
+      {(deliveryError || handoffError || (activeSession?.action === "archive" && activeSession.managedActionId && change.archived && change.tasks && change.tasks.total > change.tasks.done)) && <section class="notice lifecycle-delivery" aria-label="Lifecycle delivery">
         {activeSession?.action === "archive" && activeSession.managedActionId && change.archived && change.tasks && change.tasks.total > change.tasks.done && <p>
           {activeSession.unresolvedArchiveAcceptedActionId === activeSession.managedActionId
             ? <><strong>Unresolved archive publication accepted.</strong> Task markers remain unchanged; delivery opens a PR for review and will not auto-merge.</>
             : <><strong>{change.tasks.total - change.tasks.done} archive tasks remain unresolved.</strong> Accepting publishes this archived checkpoint for review without marking tasks complete or enabling auto-merge. <button type="button" class="btn sm" disabled={acceptingArchive} onClick={() => void acceptUnresolvedArchive()}>{acceptingArchive ? "Accepting…" : "Accept and publish archive"}</button></>}
         </p>}
         {deliveryError && <p role="alert">Lifecycle action failed: {deliveryError}</p>}
+        {handoffError && <p role="alert">Phase handoff failed: {handoffError}</p>}
       </section>}
       <StaleNotice repo={repo} change={change} />
       {(listing || hasConsole || prompt) && (
